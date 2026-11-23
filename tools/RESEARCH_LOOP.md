@@ -115,11 +115,19 @@ CLOSE와 3-seed goal 모두 마지막 측정·seed별 비교·결정의 SHA를 `
 
 1. scribe는 기존 승인에 따라 각 객체를 `state/candidate-approvals/<id>.json`에 등록하고 그 파일의 경로·SHA-256을 목록에 넣는다. 현재 hold에서는 역할 송달도 없다. 카드나 run이 바뀌면 기존 증거를 재사용해 승인한 것으로 간주할 수 없다. 변경이 승인된 후 새 ID와 그에 맞는 핀·후속 참조를 사용한다. 기존에 `after`만 쓰는 큐의 종결 후 인계는 그대로 쓸 수 있다.
 2. `i1-1/2/3`은 원 카드 §7의 ①·②·③이다. ①은 완주 차 CI 하한과 세 seed의 평지 에너지 방향, ②는 세 교란 중 하나 이상의 넘어짐, ③은 **실측** task 기준의 0.95배를 만족하는 높이에서 더 낮은 에너지를 확인한다. scribe가 원자료의 수치와 대조값을 요약하고 reviewer가 카드와 63셀 원자료에 각 판정을 묶는다. 종결 시 `decisions/<run>.json`과 서비스 `result.json`에 카드 핀과 `gates`가 남는다. `CLOSED`는 명시적인 `action=advance`, `REPORTED`는 `action=goal`이어야 하며, 양쪽 모두 해당 기준 각각에 `passed=true`, 판단 이유와 검증 가능한 측정 핀이 필요하다.
-3. I1 통과 후 I2의 CARD·준비에서 worker는 0″의 합성 trace 분화 분석 검증, stage 묶음 스크립트, 실측 iteration당 시간, 별도 B2의 종료코드 0을 기존 자료와 대조한다. 최초 B2 종료 증거는 `inbox/0-b2verify-scribe.md`에 있다. 준비 JSON에 인수받은 `requires` 영수증과 `checks`를 쓴다. 각 ID의 값은 `{"passed":true,"reason":"<측정값과 근거>","sources":[{"path":"<원자료>","sha256":"<실측 SHA>"}]}`다. scribe가 독립 확인한 뒤 `PREPARED`에서 실행 grant를 기다린다. 준비용 명령이나 파일명만으로 통과 처리하지 않는다.
+3. I1 통과 후 I2의 CARD·준비에서 worker는 0″의 합성 trace 분화 분석 검증, stage 묶음 스크립트, 실측 iteration당 시간, 별도 B2의 종료코드 0을 기존 자료와 대조한다. 최초 B2 종료 증거는 `inbox/0-b2verify-scribe.md`에 있다. 준비 JSON에 인수받은 `requires` 영수증과 `checks`를 쓴다. 각 ID의 값은 `{"passed":true,"reason":"<측정값과 근거>","sources":[{"path":"<원자료>","sha256":"<실측 SHA>"}]}`다. scribe가 독립 확인하면 준비를 마친다. 별도 범위 권한이 있는 I2·I3의 지휘 인계는 아래 절차를 따른다. 준비용 명령이나 파일명만으로 통과 처리하지 않는다.
 4. I3의 참조는 실제 활성화된 I2 후보의 승인 grant에서 run·과학 카드 핀을 가져온다. PPO의 과학 카드는 `inputs`에 `ideas/I2-warmup.md`를 핀한다. I2의 seed 40, warm-up 0 대 10 비교에서 채택할 설정에 대해 λ가 상한 20에 붙지 않음, 마지막 task ≥ 0.95 × 기준, 넘어짐 ≤ base를 원자료로 판정한다. 두 조건 모두 실패하면 I3은 대기한다. 결과가 여러 run에 흩어져 있으면 승인된 카드 비교 결과에 양쪽 근거를 연결해야 한다. 개별 arm의 종료만으로 다음 카드를 열 수 없다. I3의 s40 선별·나머지 seed 진행 기준은 원 카드 절차를 따른다.
 5. 조건을 만족하고 실제 실행 grant가 이미 있으면 등록 담당자는 그 핀을 같은 준비 후보에 추가할 수 있다. 서비스가 scribe 확인 후 활성화한다. 후보를 등록하거나 정상 종결을 기록하는 것만으로 실행 권한이 생기지 않는다.
 
 현재 I2의 카드와 실행 grant는 준비 전이다. I2 준비 담당자는 seed 40에서 두 warm-up 조건을 실행할 구현·호출 규약과 두 조건의 대조 근거를 확인한다.
+
+### I2·I3의 원승인에 따른 지휘 인계
+
+scribe가 이미 등록한 두 후보에는 별도의 지휘 위임 기록이 있다. `configs/loop-execution-scopes/<id>.json`은 등록 파일의 정확한 핀, 운영자의 원승인 기록, `ideas/backlog.md`에서 해당 아이디어의 변수·측정·비용·중단 조건이 담긴 행의 SHA-256을 묶는다. 범위를 준비로 한정한 다른 후보는 기존대로 `PREPARED`에서 멈춘다. I1의 변경을 승인한 뒤 선행 카드나 run이 달라진 경우, 지휘가 같은 등록 담당 scribe에게 후속 참조 갱신을 맡긴다. scribe는 기존 후보의 grant 발급·활성화 이력을 확인하고 미사용 원승인만 새 등록 핀에 연결한다.
+
+1. worker는 실제 과학 카드·커밋·선행 결과를 고정한 준비 파일에 위임 핀 `scope`, 대조한 `limits`, 실행할 `run_plan`을 남긴다. `run_plan`은 `approved`와 `decision`을 제외한 구체적 grant 필드다. 서비스가 기존 실행 규약으로 이 계획을 검사하고, scribe는 실제 입력·구현과 원문 행을 독립 대조한 뒤 `queue_verify_ready`로 회신한다. I2 비용 판단에는 0″ 실측이 필요하다.
+2. `PREPARED`에 도달하면 train 서비스가 선행 통과·준비·범위·현재 hold를 재확인하고 기존 지휘 w1:p1에 `queue_issue_grant`를 보낸다. 지휘는 작업의 `grant_path`에 점검한 계획과 동일한 grant를 쓰고 회신한다. scribe가 `queue_register`로 원승인·계획·지휘 영수증과 발급 파일을 대조하면 서비스가 같은 grant를 등록하고 활성화한다. 운영자 판단은 범위 변경에만 요청한다.
+3. 수신·회신 증거는 `runs/.research-loop/handoff-<id>/tasks/`, 발급 파일은 `execution-grant.json`, 활성화 영수증은 같은 handoff 디렉터리의 `activation.json`이다. 서비스 재시작은 이미 보낸 지휘 업무의 응답을 기다린다. 송달 여부가 불명확할 때는 기존 `sent.json`·`delivery.json`과 지휘 pane을 대조한다.
 
 ## 학습 0회 평가 카드
 

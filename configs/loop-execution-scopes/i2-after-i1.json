@@ -1,0 +1,13 @@
+{
+  "delegation": "conductor_issue_within_scope",
+  "idea": "I2-warmup",
+  "candidate": {
+    "path": "state/candidate-approvals/i2-after-i1.json",
+    "sha256": "0574c107edb7053bf298a2a3a3df3b09cc80f7a200c612903c44b3fce683d70b"
+  },
+  "operator_approval": {
+    "path": "inbox/0-b2verify-scribe.md",
+    "sha256": "6d927fd51d2f39f3dbcdf83c50cd7a1b571e58d1f855a5747eb3f11f645e26e9"
+  },
+  "limits_row_sha256": "14d60316261d2aab5dc0e8ae5c95cfb82a32fbce9f20cf52d05c51071e91c386"
+}

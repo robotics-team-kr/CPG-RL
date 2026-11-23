@@ -527,6 +527,8 @@ def submit(folder, result, data, token=None):
             if (d / "state.json").exists():
                 active = read(d / "state.json")
                 require(active["phase"] == "WAIT" and active["tasks"][-1]["id"] == task["id"], "Superseded task")
+                if task["kind"] == "queue_issue_grant" and result == "RESULT: OK":
+                    research_queue.check_issued_grant(ROOT, active, task, data)
             write_json(path, report)
         # reply.json is authoritative; the inbox also follows the conductor's existing contract.
         destination = ROOT / "inbox" / (task["id"] + ".md")
@@ -594,7 +596,7 @@ def dispatch(d, g, s, transport):
             s.update(next_state)
         except (ValueError, TypeError, KeyError, OSError) as error:
             t["invalid_reply"] = str(error)
-            if t.get("retry_count", 0) >= 2:
+            if kind == "queue_issue_grant" or t.get("retry_count", 0) >= 2:
                 hold(s, f"Unresolved {kind} receipt: {error}")
             else:
                 request(s, owner, kind, t["evidence"])
@@ -912,7 +914,7 @@ def close_result(d, g, s, ev, data):
 def consume(d, g, s, t, result, data):
     kind, ev = t["kind"], t["evidence"]
     if kind.startswith("queue_"):
-        research_queue.consume(ROOT, s, t, data, result)
+        research_queue.consume(ROOT, s, t, data, result, validate_grant)
     elif kind == "eval_facts" and result == "RESULT: OK":
         require(data.get("verified") is True and data.get("facts"), "Missing verified evaluation summary")
         if not reserve(g, t, "gate"):
@@ -1232,6 +1234,8 @@ def retry(run, task):
         t = s["tasks"][-1]
         require(s["phase"] == "WAIT" and t["id"] == task and not (task_path(d, t) / "reply.json").exists(),
                 "Task is no longer waiting")
+        require(t["kind"] != "queue_issue_grant" or not (task_path(d, t) / "delivery.json").exists(),
+                "Conductor already received this scope review")
         t["superseded"] = True
         request(s, t["owner"], t["kind"], t["evidence"])
         write_json(d / "state.json", s)

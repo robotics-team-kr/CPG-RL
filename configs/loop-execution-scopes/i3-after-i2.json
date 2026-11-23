@@ -1,0 +1,13 @@
+{
+  "delegation": "conductor_issue_within_scope",
+  "idea": "I3-objective",
+  "candidate": {
+    "path": "state/candidate-approvals/i3-after-i2.json",
+    "sha256": "989026bc021020f974238b875e5c740c15e94d1e22faa41e8ee96d28bcf40941"
+  },
+  "operator_approval": {
+    "path": "inbox/0-b2verify-scribe.md",
+    "sha256": "6d927fd51d2f39f3dbcdf83c50cd7a1b571e58d1f855a5747eb3f11f645e26e9"
+  },
+  "limits_row_sha256": "34300bc570ecea14da4235038c409db5913512fb00f03b9fb344f07c3fcbdac5"
+}
