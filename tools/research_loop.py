@@ -14,11 +14,19 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
 from filelock import FileLock
 
 from legged_gym.run_files import publish, write_json
+
+if __package__:
+    from . import research_eval, research_notify, research_queue
+else:
+    import research_eval
+    import research_notify
+    import research_queue
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "runs/.research-loop"
@@ -26,7 +34,7 @@ PLUGIN = ROOT / ".pstack/upstream/harness/pstack/claude-code"
 MODE = PLUGIN / "skills/poteto-mode"
 REV = "7a583913eb1b8d1a0ee76753d1a2cf072e7b54f9"
 ACTIVE = {"SCREEN", "FULL", "CONFIRM", "L4", "L5", "L6", "CHECK", "GATE", "RUNNING"}
-ROLES = {"scribe": "w1:p2", "worker": "w1:p3", "reviewer": "w1:p4", "train": "w1:p5"}
+ROLES = {"conductor": "w1:p1", "scribe": "w1:p2", "worker": "w1:p3", "reviewer": "w1:p4", "train": "w1:p5"}
 TERMINAL = {"DONE", "CLOSED", "REPORTED", "NEEDS_APPROVAL"}
 FIRST = {"ok": "RESULT: OK", "goal": "RESULT: OK", **{
     k: f"RESULT: ANOMALY {k}" for k in ("nan", "unstable", "plateau", "kill", "crash")}}
@@ -105,12 +113,16 @@ def approved(g):
         raise ApprovalError(str(error)) from error
 
 
-def validate_grant(g):
-    current = state()
+def validate_grant(g, current=None):
+    current = state() if current is None else current
     require(current.get("idea_id") == g["idea"] and current.get("run_id") == g["run"]
             and current.get("phase") in ACTIVE, "Conductor has no active approval for this run")
     require(g["approved"] is True and g["run"] == Path(g["run"]).name and NAME.fullmatch(g["run"]),
             "Invalid grant")
+    require(g.get("idea") != "I1-tension" or g.get("mode") == "evaluation", "Frozen I1 requires evaluation-only approval")
+    if g.get("mode") == "evaluation":
+        research_eval.validate(ROOT, g)
+        return
     allowed = {"approved", "idea", "run", "commit", "decision", "card", "inputs", "options", "task", "seed",
                "seeds", "chunk", "screen", "full", "lr", "evaluate", "confirm", "baseline"}
     require(not set(g) - allowed, "Unrecognized grant fields")
@@ -164,8 +176,8 @@ def validate_grant(g):
 def initial(g):
     baseline = g.get("baseline")
     step = baseline["step"] if baseline else 0
-    return dict(run=g["run"], idea=g["idea"], phase="TRAIN", n=1, step=step,
-                good=baseline["checkpoint"] if baseline else None, lr=g["lr"],
+    return dict(run=g["run"], idea=g["idea"], phase="EVALUATE" if g.get("mode") == "evaluation" else "TRAIN", n=1, step=step,
+                good=baseline["checkpoint"] if baseline else None, lr=g.get("lr"),
                 bad=0, crashes=0, stage="screen", physical=baseline.get("physical") if baseline else None,
                 confirmations=[], tasks=[], history=[], ticket=0)
 
@@ -459,6 +471,7 @@ def reserve(g, task, kind):
 
 
 INSTRUCTIONS = {
+    **research_queue.INSTRUCTIONS,
     "check": "대조한 health의 status를 첫 줄에 그대로 매핑(ok/goal=OK, 그 외 ANOMALY <status>). "
              "facts 필드에 수치·추세·파일 근거를 요약. 실제 연구는 해당 task-id로 STATUS/journal에 한 번 기록.",
     "reconcile": "중단된 train/eval 로그, 종료 마커, 체크포인트를 대조. 중복 작업 금지. "
@@ -472,10 +485,15 @@ INSTRUCTIONS = {
                 "resume에서 허용된 변경은 changes=half_lr뿐이다. 카드 밖 변경은 NEEDS_APPROVAL.",
     "close": "지정된 scribe 요약·카드·lessons만 읽어 action=stop, hypothesis, reason, lesson을 반환. "
              "대조 증거가 있으면 finding=supported|refuted|discuss, question을 추가. 일상 종료는 finding 생략.",
-    "confirm": "세 seed의 run·step·대조 수치와 재현 파일을 검증하고 task-id로 journal/STATUS에 한 번 기록. 모두 카드 기준 통과 시 facts, question, verified=true. "
+    "confirm": "세 seed의 run·step·대조 수치와 재현 파일을 검증. 모두 카드 기준 통과 시 facts, question, verified=true. "
                "실패가 있으면 verified=false와 facts.",
-    "record": "결정 파일 근거로 journal/lessons/backlog/STATUS를 해당 task-id로 한 번만 갱신. "
-              "next에 다음 승인 후보 또는 후보 없음과 근거를 작성. 후보의 실행·카드 변경 권한은 없다.",
+    "eval_facts": "등록된 카드·seed별 비교와 원자료를 대조해 facts, verified=true를 반환하라. 수치·추세만 보고한다.",
+    "eval_judge": "scribe 요약과 지정 카드로 평가 완료 판정. action=stop|goal|revise_env, reason을 명시. "
+                  "stop이면 hypothesis/lesson 포함. goal은 seed 3개가 각각 카드 기준을 충족한 근거를 seed_results에 "
+                  "문자열 seed키, {passed:true,reason:카드 근거,source:해당 seed의 비교 핀} 값으로 작성하고 question을 지정한다. 카드 변경은 question 필수.",
+    "record": "evidence의 result JSON을 읽고 report 경로에 실제 결과·수치·근거를 기록. report 안에 result와 sources의 경로를 넣어라. "
+              "decision이 있으면 report에 decision 경로도 넣고, outcome·measurements를 그대로 적어라. 각 ledgers 파일에 record_id, outcome, report 경로를 포함한 한 줄을 추가·갱신한다. decision의 lesson은 lessons에 기록. "
+              "facts에 결과를 요약하고 next에는 승인 후보/대기 근거를 쓰라. 인계와 실행 권한 대조는 서비스가 수행한다.",
 }
 
 
@@ -520,10 +538,13 @@ def dispatch(d, g, s, transport):
         return True
     facts = t["evidence"]
     # The scientific reviewer gets only the scribe summary and explicitly named material.
-    if owner == "reviewer":
+    if owner == "reviewer" and not kind.startswith("queue_"):
         checks = [x for x in s["tasks"] if x["owner"] == "scribe" and x.get("reply", {}).get("data", {}).get("facts")]
         facts = {"summary": checks[-1]["reply"]["data"]["facts"] if checks else "", "card": g.get("card"),
                  "lessons": "lessons.md", "step": s["step"]}
+        if kind == "eval_judge":
+            facts["comparisons"] = t["evidence"]["comparisons"]
+            facts["seeds"] = t["evidence"]["seeds"]
     brief = {**t, "evidence": facts, "instruction": INSTRUCTIONS[kind]}
     if owner == "reviewer":
         brief.pop("recovery", None)
@@ -538,7 +559,7 @@ def dispatch(d, g, s, transport):
         try:
             consume(d, g, next_state, t, r["result"], r["data"])
             s.update(next_state)
-        except (ValueError, TypeError, KeyError) as error:
+        except (ValueError, TypeError, KeyError, OSError) as error:
             t["invalid_reply"] = str(error)
             if t.get("retry_count", 0) >= 2:
                 hold(s, f"Unresolved {kind} receipt: {error}")
@@ -584,7 +605,11 @@ def dispatch(d, g, s, transport):
             subprocess.run(["herdr", "agent", "prompt", ROLES[owner], "/clear"], check=True)
             subprocess.run(["herdr", "agent", "wait", ROLES[owner], "--timeout", "30000"], check=True)
             require(transport_ready(owner), "Reviewer did not settle after /clear")
-        subprocess.run(["herdr", "agent", "prompt", ROLES[owner], prompt], check=True)
+        ack = subprocess.run(["herdr", "agent", "prompt", ROLES[owner], prompt], check=True, capture_output=True, text=True)
+        if ack.stdout:
+            target = json.loads(ack.stdout)["result"]["agent"]
+            require(target.get("pane_id") == ROLES[owner], "Unexpected Herdr destination")
+            write_json(folder / "delivery.json", {"task": t["id"], "channel": "herdr", "pane": target["pane_id"]})
     except (subprocess.SubprocessError, OSError, ValueError) as error:
         publish(folder / "delivery-error.txt", str(error))
         print(f"LOOP_DELIVERY_UNCERTAIN {folder}", flush=True)
@@ -598,6 +623,7 @@ def transport_ready(owner):
     entry = json.loads(result.stdout)["result"]
     agent = entry.get("agent", entry)
     return agent.get("pane_id") == ROLES[owner] and agent.get("agent_status") in {"idle", "done"} and agent.get("agent") in (
+        {"codex", "claude", "claude-code"} if owner == "conductor" else
         {"claude", "claude-code"} if owner == "reviewer" else {"codex"})
 
 
@@ -655,28 +681,108 @@ def alert(g, s, finding, question, reports):
     return pin(path)
 
 
+def deliver_queue_notice(directory, run, key, body):
+    return research_notify.deliver(directory, run, key, body, once, lambda: transport_ready("conductor"))
+
+
 def wake(d, g, s, transport):
-    if transport != "herdr" or g.get("fixture"):
-        return
-    if s["phase"] == "NEEDS_APPROVAL":
-        name = "approval"
-    elif s.get("notification"):
-        name = "result"
-    else:
-        return
-    deliver_notice(d, g, name)
+    if g.get("fixture"):
+        return True
+    # Scientific decisions reach the human UI even when agent work uses the mailbox.
+    messages = []
+    recording = s["phase"] == "WAIT" and s["tasks"] and s["tasks"][-1]["kind"] == "record"
+    if s.get("notification") and not recording:
+        result = read(pinned(s["notification"]))
+        for entry in [result, *([result["confirmed_goal"]] if "confirmed_goal" in result else [])]:
+            if entry["finding"] in {"goal", "refuted", "discuss"}:
+                numbers = [f"s{x['seed']} {x['metric']} {x['value']} / control {x['control']}" for x in entry["evidence"]]
+                body = f"{g['run']} {entry['finding']}\n" + "\n".join(numbers) + f"\n{entry['question']}\n{s['notification']['path']}"
+                messages.append((entry["finding"], body))
+    if s.get("card_change"):
+        c = s["card_change"]
+        messages.append(("card-change", f"{g['run']} step={c['step']} card change\n{c['reason']}\n{c['question']}\n{c['evidence']}"))
+    accepted = [deliver_queue_notice(d, g["run"], name, body) for name, body in messages]
+    return all(accepted)
 
 
-def deliver_notice(d, g, name):
-    notice = ROOT / "inbox" / f"{g['run']}-{name}.md"
-    sent = d / f"{name}-notice.sent"
-    if not sent.exists():
-        publish(sent, str(notice))
-        try:
-            subprocess.run(["herdr", "notification", "show", f"{g['run']} {name}", "--body", notice.read_text()[:1800]],
-                           check=False)
-        except OSError as error:
-            publish(d / f"{name}-notice.error", str(error))
+def card_change(s, g, t, data):
+    reason = data.get("reason")
+    question = data.get("question") or f"카드 변경을 승인할까요? {reason}"
+    require(isinstance(reason, str) and reason.strip(), "Card change needs a specific reason")
+    task = task_path(WORK / g["run"], t) / "task.json"
+    refs = [str(task.relative_to(ROOT))]
+    if g.get("card"):
+        refs.append(g["card"]["path"])
+    if s["history"]:
+        ev = s["history"][-1]
+        refs.extend(r["path"] for key in ("raw", "health", "report") if (r := ev.get(key)))
+        refs.extend(r["path"] for r in ev.get("comparisons", []))
+    s["card_change"] = dict(reason=reason, question=question, step=t["step"], evidence=" ".join(refs))
+    hold(s, reason)
+
+
+def start_record(d, g, s, outcome, decision_ref=None):
+    latest = s["history"][-1]
+    sources = [ref for key in ("raw", "health", "report", "log") if (ref := latest.get(key))]
+    sources.extend(ref for ref in latest.get("comparisons", []) if ref not in sources)
+    sources.extend(ref for ref in s.get("confirmations", []) if ref not in sources)
+    if not sources and latest.get("checkpoint"):
+        sources.append(latest["checkpoint"])
+    require(sources, "Cannot close without measured evidence")
+    for ref in sources:
+        pinned(ref)
+    if decision_ref:
+        record = read(pinned(decision_ref))
+        require(record["run"] == g["run"] and record["step"] == latest["step"], "Decision does not match final evidence")
+    measurements = [f"{g['run']} step={latest['step']} status={latest['status']}"]
+    for ref in sources:
+        if ref not in [latest.get("report"), *latest.get("comparisons", []), *s.get("confirmations", [])]:
+            continue
+        row = read(pinned(ref))
+        if {"seed", "metric", "value", "control"} <= set(row):
+            measurements.append(f"s{row['seed']} {row['metric']}={row['value']} control={row['control']}")
+    evidence = dict(run=g["run"], idea=g["idea"], step=latest["step"], outcome=outcome, measurements=measurements,
+                    sources=sources, decision=decision_ref, notification=s.get("notification"))
+    path = d / "result.json"
+    require(not path.exists() or read(path) == evidence, "Conflicting run result")
+    if not path.exists():
+        write_json(path, evidence)
+    ledgers = ["journal.md", "STATUS.md"]
+    if decision_ref and read(pinned(decision_ref)).get("lesson"):
+        ledgers.append("lessons.md")
+    if (ROOT / "ideas/backlog.md").is_file():
+        ledgers.append("ideas/backlog.md")
+    request(s, "scribe", "record", dict(result=pin(path), sources=sources, decision=decision_ref,
+                                        report=f"runs/{g['run']}/report.md", ledgers=ledgers, outcome=outcome))
+    last = s["tasks"][-1]
+    last["evidence"]["record_id"] = last["id"]
+
+
+def verify_records(g, spec, data):
+    result = read(pinned(spec["result"]))
+    require(result["run"] == g["run"] and data.get("facts"), "Missing scribe result summary")
+    report = (ROOT / spec["report"]).resolve(strict=True)
+    require(report.is_relative_to(ROOT / "runs" / g["run"]), "Result report outside run")
+    body = report.read_text()
+    for ref in [spec["result"], *spec["sources"], *([spec["decision"]] if spec.get("decision") else [])]:
+        pinned(ref)
+        require(ref["path"] in body, f"Result report missing evidence {ref['path']}")
+    require(spec["outcome"] in body and all(line in body for line in result["measurements"]),
+            "Report missing measured outcome or seed/control comparison")
+    records = {"result": spec["result"], "report": pin(report), "ledgers": {}}
+    for name in spec["ledgers"]:
+        path = ROOT / name
+        matched = [line for line in path.read_text().splitlines() if spec["record_id"] in line and
+                   spec["outcome"] in line and spec["report"] in line]
+        require(len(matched) == 1, f"{name} requires one linked entry for {spec['record_id']}")
+        if name == "lessons.md":
+            lesson = read(pinned(spec["decision"]))["lesson"]
+            lessons = lesson if isinstance(lesson, list) else [lesson]
+            for item in lessons:
+                text = item.get("lesson") if isinstance(item, dict) else item
+                require(isinstance(text, str) and text in matched[0], "Lesson disagrees with the close decision")
+        records["ledgers"][name] = {"file": pin(path), "entry": matched[0]}
+    return records
 
 
 def reconcile_launch(d, s, phase, action, evidence):
@@ -705,15 +811,57 @@ def reconcile_launch(d, s, phase, action, evidence):
         s.update(n=s["n"] + 1, phase=phase, fork=True)
 
 
+def close_result(d, g, s, ev, data):
+    require(data["action"] == "stop" and "lesson" in data and all(data.get(k) for k in ("reason", "hypothesis")),
+            "L7 requires a complete stop decision")
+    if data.get("finding") in {"refuted", "discuss"}:
+        s["notification"] = alert(g, s, data["finding"], data["question"], ev.get("comparisons") or ([ev["report"]] if ev.get("report") else []))
+    start_record(d, g, s, "CLOSED", decision(s, data))
+
+
 def consume(d, g, s, t, result, data):
     kind, ev = t["kind"], t["evidence"]
-    if result == "RESULT: NEEDS_APPROVAL":
+    if kind.startswith("queue_"):
+        research_queue.consume(ROOT, s, t, data, result)
+    elif kind == "eval_facts" and result == "RESULT: OK":
+        require(data.get("verified") is True and data.get("facts"), "Missing verified evaluation summary")
+        if not reserve(g, t, "gate"):
+            hold(s, "GATE limit reached (6 per idea / 20 overall)")
+            return
+        s["history"].append(ev)
+        if ev["verdict"] == "goal" and len(ev["seeds"]) == 3:
+            s["confirmations"] = ev["comparisons"]
+            request(s, "scribe", "confirm", ev["comparisons"])
+        else:
+            request(s, "reviewer", "eval_judge" if ev["verdict"] == "review" else "close", ev)
+    elif kind == "eval_judge" and result == "RESULT: OK":
+        require(data.get("reason"), "Reviewer verdict lacks card evidence")
+        if data["action"] == "goal":
+            seeds = data.get("seed_results", {})
+            require(len(ev["seeds"]) == 3 and set(seeds) == {str(i) for i in ev["seeds"]},
+                    "Missing three scientific seed verdicts")
+            for seed, ref in zip(ev["seeds"], ev["comparisons"], strict=True):
+                row = seeds[str(seed)]
+                require(isinstance(row, dict) and row.get("passed") is True and row.get("source") == ref and
+                        isinstance(row.get("reason"), str) and row["reason"].strip() and read(pinned(ref))["seed"] == seed,
+                        "Goal requires positive, evidence-bound scientific verdicts for every seed")
+            s["confirmations"] = ev["comparisons"]
+            s["notification"] = alert(g, s, "goal", data["question"], ev["comparisons"])
+            start_record(d, g, s, "REPORTED")
+        elif data["action"] == "revise_env":
+            card_change(s, g, t, data)
+        else:
+            require(data["action"] == "stop", "Unsupported evaluation verdict")
+            close_result(d, g, s, ev, data)
+    elif result == "RESULT: NEEDS_APPROVAL" and data.get("action") == "revise_env":
+        card_change(s, g, t, data)
+    elif result == "RESULT: NEEDS_APPROVAL":
         hold(s, data.get("reason", "Owner requests approval"))
     elif kind == "check":
         require(result == FIRST[ev["status"]] and data.get("facts"), "Scribe RESULT disagrees with health")
         if reserve(g, t, "gate"):
             report = read(pinned(ev["report"])) if ev.get("report") else {}
-            if ev["status"] != "goal" and report.get("finding") and not g.get("fixture"):
+            if ev["status"] != "goal" and report.get("finding") in {"discuss", "refuted"} and not g.get("fixture"):
                 s["notification"] = alert(g, s, report["finding"], report["question"], [ev["report"]])
             route(s, g, ev)
         else:
@@ -756,17 +904,15 @@ def consume(d, g, s, t, result, data):
                 advance(s)
         elif action == "resume" and data.get("changes") == "half_lr" and s["good"]:
             request(s, "worker", "halve", ev)
+        elif action == "revise_env":
+            card_change(s, g, t, data)
         else:
             hold(s, "Approval required for " + str(action))
     elif kind == "close":
-        require(data["action"] == "stop" and all(data.get(k) for k in ("reason", "lesson", "hypothesis")),
-                "L7 requires a complete stop decision")
-        if data.get("finding"):
-            s["notification"] = alert(g, s, data["finding"], data["question"], [ev["report"]] if ev.get("report") else [])
-        request(s, "scribe", "record", {"decision": decision(s, data)})
+        close_result(d, g, s, ev, data)
     elif kind == "record":
         require(data.get("next"), "Missing next approved candidate or reason none is available")
-        s.update(phase="CLOSED", next_candidate=data["next"])
+        s.update(phase=ev["outcome"], records=verify_records(g, ev, data), next_candidate=data["next"])
     elif kind == "confirm":
         require(data.get("facts"), "Independent seed evidence required")
         seeds = [read(pinned(r)) for r in s["confirmations"]]
@@ -774,7 +920,7 @@ def consume(d, g, s, t, result, data):
                 len(set(g["seeds"])) == 3, "Missing distinct confirmed seeds")
         if data.get("verified") is True and all(r["passed"] is True for r in seeds):
             s["notification"] = alert(g, s, "goal", data["question"], s["confirmations"])
-            s["phase"] = "REPORTED"
+            start_record(d, g, s, "REPORTED")
         else:
             request(s, "reviewer", "close", s["history"][-1])
 
@@ -783,7 +929,10 @@ def tick(d, g, s, transport):
     phase = s["phase"]
     if phase == "WAIT":
         return dispatch(d, g, s, transport)
-    if phase == "TRAIN":
+    if phase == "EVALUATE":
+        ev = research_eval.execute(ROOT, d, g, once)
+        request(s, "scribe", "eval_facts", ev)
+    elif phase == "TRAIN":
         ev = analyze(d, g, s)
         request(s, "scribe", "check", ev)
     elif phase == "PROBE":
@@ -808,18 +957,31 @@ def tick(d, g, s, transport):
 def service(d, g, transport, smoke):
     plugin_ready()
     manifest = d / "implementation.json"
-    if not manifest.exists():
-        paths = [ROOT / name for name in ("tools/research_loop.py", "tools/health_check.py", "train.py",
+    if not manifest.exists() or g.get("auto_worker"):
+        paths = [ROOT / name for name in ("tools/research_loop.py", "tools/research_eval.py", "tools/research_notify.py",
+                                          "tools/research_queue.py", "tools/health_check.py", "tools/smoke_b2.sh", "train.py",
                                           "legged_gym/scripts/train.py", "legged_gym/utils/task_registry.py")]
-        write_json(manifest, dict(commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-                                  pstack=REV, sources=[pin(p) for p in paths]))
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        receipt = dict(commit=head, pstack=REV, sources=[pin(p) for p in paths])
+        if g.get("auto_worker"):
+            require(head == g["revision"], "Automatic smoke requires the requested revision")
+            shipped = [str(p.relative_to(ROOT)) for p in paths if p.parent == ROOT / "tools"]
+            require(subprocess.run(["git", "diff", "--quiet", "HEAD", "--", *shipped], cwd=ROOT).returncode == 0,
+                    "Automatic smoke must run the committed implementation")
+            require(not manifest.exists() or read(manifest) == receipt, "Smoke source changed during restart")
+        if not manifest.exists():
+            write_json(manifest, receipt)
     require(d.name == g["run"] and bool(g.get("fixture")) == smoke, "Grant namespace mismatch")
     while True:
         with FileLock(d / "state.lock"):
             path = d / "state.json"
             s = read(path) if path.exists() else initial(g)
-            if s.get("notification") and s["phase"] != "NEEDS_APPROVAL":
+            if s.get("notification") and s["phase"] not in TERMINAL:
                 wake(d, g, s, transport)
+            if s["phase"] in {"CLOSED", "REPORTED"} and not s.get("records"):
+                decision_path = ROOT / "decisions" / (g["run"] + ".json")
+                start_record(d, g, s, s["phase"], pin(decision_path) if decision_path.exists() else None)
+                write_json(path, s)
             if s["phase"] in TERMINAL:
                 print(f"LOOP_{s['phase']} {d} {s.get('reason', '')}", flush=True)
                 if s["phase"] == "CLOSED":
@@ -831,14 +993,18 @@ def service(d, g, transport, smoke):
                     notice = ROOT / "inbox" / (g["run"] + "-approval.md")
                     if not notice.exists():
                         publish(notice, f"RESULT: NEEDS_APPROVAL\n{s['reason']}\n{path}\n")
-                wake(d, g, s, transport)
-                return s["phase"]
+                if wake(d, g, s, transport):
+                    return s["phase"]
+                return "WAIT_DELIVERY"
             try:
                 if not smoke:
                     current = state()
                     auth = ROOT / "state/approved-runs" / (g["run"] + ".json")
-                    if (current.get("run_id") != g["run"] or current.get("phase") not in ACTIVE or
-                            not auth.exists() or read(auth) != g):
+                    recording_closed_run = (current.get("phase") in {"CLOSED", "REPORTED"} and
+                                            s["phase"] == "WAIT" and s["tasks"][-1]["kind"] == "record")
+                    if (current.get("mode", "LOOP") != "LOOP" or current.get("run_id") != g["run"]
+                            or (current.get("phase") not in ACTIVE and not recording_closed_run)
+                            or not auth.exists() or read(auth) != g):
                         return "SUSPENDED"
                     if s["phase"] != "WAIT":
                         approved(effective_grant(g, s))
@@ -855,8 +1021,6 @@ def service(d, g, transport, smoke):
                             name = s["repair"] + "-approval"
                             notice = ROOT / "inbox" / f"{g['run']}-{name}.md"
                             publish(notice, f"RESULT: NEEDS_APPROVAL\n{error}\nstate/approved-repairs/{s['repair']}.json\n")
-                            if transport == "herdr":
-                                deliver_notice(d, g, name)
                             print(f"LOOP_WAIT_REPAIR {s['repair']} {error}", flush=True)
                         changed = False
                     else:
@@ -873,19 +1037,39 @@ def service(d, g, transport, smoke):
             time.sleep(2)
 
 
-def smoke_dir():
+def smoke_dir(request_id=None, revision=None):
     pointer = WORK / "smoke-active.json"
-    if pointer.exists():
+    if request_id is not None:
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,48}", request_id), "Invalid B2 request ID")
+        require(isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{7,40}", revision), "Supply the expected commit")
+        run = "b2-loop-" + request_id
+        d = WORK / run
+        if (d / "grant.json").exists():
+            grant = read(d / "grant.json")
+            require(grant.get("request_id") == request_id and grant.get("revision", "").startswith(revision),
+                    "Smoke ID belongs to a different request")
+            return d
+        require(not d.exists() and not (ROOT / "runs" / run).exists(), "Smoke ID already exists")
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        require(head.startswith(revision), "Training checkout is at a different commit")
+        require(transport_ready("worker"), "Start this fresh smoke when the Codex worker is idle")
+    elif pointer.exists():
         d = WORK / read(pointer)["run"]
         path = d / "state.json"
         if not path.exists() or read(path)["phase"] not in TERMINAL:
             return d
-    run = "b2-loop-" + uuid.uuid4().hex[:12]
+    if request_id is None:
+        run = "b2-loop-" + uuid.uuid4().hex[:12]
     d = WORK / run
-    d.mkdir()
-    write_json(d / "grant.json", dict(fixture=True, run=run, idea="B2-smoke", seed=40, seeds=[40, 41, 42],
-                                      task="mini_cheetah_allgaits", chunk=1, screen=2, full=2, lr=0.001,
-                                      options=dict(rl_device="cpu", num_envs=4, num_threads=1, torch_threads=1)))
+    grant = dict(fixture=True, request_id=request_id, revision=head if request_id else None, auto_worker=bool(request_id),
+                 run=run, idea="B2-smoke", seed=40, seeds=[40, 41, 42],
+                 task="mini_cheetah_allgaits", chunk=1, screen=2, full=2, lr=0.001,
+                 options=dict(rl_device="cpu", num_envs=4, num_threads=1, torch_threads=1))
+    with TemporaryDirectory(dir=WORK, prefix=".new-smoke-") as temp:
+        prepared = Path(temp) / "run"
+        prepared.mkdir()
+        write_json(prepared / "grant.json", grant)
+        prepared.rename(d)
     write_json(pointer, {"run": run})
     return d
 
@@ -893,9 +1077,19 @@ def smoke_dir():
 def active_dir():
     current = state()
     run = current.get("run_id")
-    if current["phase"] not in ACTIVE or not run:
+    if current.get("mode", "LOOP") != "LOOP" or not run:
         return None
     require(NAME.fullmatch(run), "Unsafe active run id")
+    if current["phase"] not in ACTIVE:
+        if current["phase"] not in {"CLOSED", "REPORTED"}:
+            return None
+        prior = WORK / run / "state.json"
+        if not prior.exists():
+            return None
+        previous = read(prior)
+        recording = previous["phase"] == "WAIT" and previous["tasks"][-1]["kind"] == "record"
+        if previous["phase"] not in {"CLOSED", "REPORTED"} and not recording:
+            return None
     path = ROOT / "state/approved-runs" / (run + ".json")
     if not path.is_file():
         return None
@@ -915,6 +1109,7 @@ def pickup(run, task, owner):
     require(NAME.fullmatch(run) and owner in {"worker", "scribe"}, "Invalid Codex assignment")
     d = WORK / run
     with FileLock(d / "state.lock"):
+        require(not read(d / "grant.json").get("auto_worker") or owner != "worker", "This smoke requires automatic worker delivery")
         s = read(d / "state.json")
         current = s["tasks"][-1]
         require(s["phase"] == "WAIT" and (current["id"], current["owner"]) == (task, owner),
@@ -941,12 +1136,60 @@ def retry(run, task):
         write_json(d / "state.json", s)
 
 
+def serve_once(transport):
+    d = active_dir()
+    if d:
+        # Enter even for a terminal record once after restart: its inbox notification
+        # may still need publishing if the train shell died after the state commit.
+        path = d / "state.json"
+        phase = read(path)["phase"] if path.exists() else None
+        old_close = phase in {"CLOSED", "REPORTED"} and not read(path).get("records")
+        if old_close or phase not in TERMINAL or not (d / "settled.json").exists():
+            outcome = service(d, read(d / "grant.json"), transport, False)
+            if outcome in TERMINAL:
+                write_json(d / "settled.json", {"phase": outcome})
+    research_queue.poll(ROOT, WORK, transport, request, dispatch, validate_grant, ready=transport_ready,
+                        notify=deliver_queue_notice)
+
+
+def verify_smoke_result(d, s):
+    """Revalidate the completed attempt on repeated invocation; never relaunch it."""
+    worker = next(t for t in s["tasks"] if t["kind"] == "repair")
+    receipt = read(task_path(d, worker) / "delivery.json")
+    require(receipt == {"task": worker["id"], "channel": "herdr", "pane": ROLES["worker"]},
+            "Automatic worker delivery was not acknowledged")
+    proof = {"run": d.name, "implementation": pin(d / "implementation.json"), "worker": receipt,
+             "final_health": s["history"][-1]["health"], "checkpoint": s["good"], "replies": []}
+    for ref in read(pinned(proof["implementation"]))["sources"]:
+        pinned(ref)
+    for event in s["history"]:
+        for key in ("health", "log", "checkpoint", "crash"):
+            if event.get(key):
+                pinned(event[key])
+    for task in s["tasks"]:
+        path = task_path(d, task) / "reply.json"
+        require(read(path) == task["reply"], "Changed role receipt")
+        if task["kind"] == "verify":
+            ev = task["evidence"]["smoke"]
+            require(read(pinned(ev["health"]))["status"] == "ok" and task["reply"]["data"]["verified"] is True,
+                    "Missing independent repair smoke verification")
+            pinned(ev["checkpoint"])
+        proof["replies"].append(pin(path))
+    path = d / "smoke-result.json"
+    require(not path.exists() or read(path) == proof, "Smoke evidence differs on replay")
+    if not path.exists():
+        write_json(path, proof)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
     for name in ("serve", "smoke"):
         p = sub.add_parser(name)
         p.add_argument("--transport", choices=["herdr", "mailbox"], default="herdr")
+        if name == "smoke":
+            p.add_argument("--request-id", help="Idempotency key for a fresh automatic worker-delivery smoke")
+            p.add_argument("--at", help="Expected implementation commit for this request")
     p = sub.add_parser("reply")
     p.add_argument("folder", type=Path)
     p.add_argument("--result", required=True)
@@ -975,7 +1218,9 @@ def main():
     WORK.mkdir(parents=True, exist_ok=True)
     with FileLock(WORK / "train-service.lock", timeout=0):
         if args.cmd == "smoke":
-            d = smoke_dir()
+            require(bool(args.request_id) == bool(args.at), "Supply both --request-id and --at")
+            require(not args.request_id or args.transport == "herdr", "Named smoke requires Herdr")
+            d = smoke_dir(args.request_id, args.at)
             outcome = service(d, read(d / "grant.json"), args.transport, True)
             require(outcome == "DONE", f"Smoke stopped: {outcome}")
             s = read(d / "state.json")
@@ -983,22 +1228,15 @@ def main():
                     s["step"] == 2 and s["tasks"][-1]["owner"] == "scribe", "Incomplete B2 evidence")
             for task in s["tasks"]:
                 require("reply" in task, "Missing completion evidence")
+            if args.request_id:
+                verify_smoke_result(d, s)
             print(f"B2_LOOP_OK {d}", flush=True)
             return
         print("LOOP_WAIT_APPROVED", flush=True)
         last_error = None
         while True:
             try:
-                d = active_dir()
-                if d:
-                    # Enter even for a terminal record once after restart: its inbox notification
-                    # may still need publishing if the train shell died after the state commit.
-                    path = d / "state.json"
-                    phase = read(path)["phase"] if path.exists() else None
-                    if phase not in TERMINAL or not (d / "settled.json").exists():
-                        outcome = service(d, read(d / "grant.json"), args.transport, False)
-                        if outcome in TERMINAL:
-                            write_json(d / "settled.json", {"phase": outcome})
+                serve_once(args.transport)
                 last_error = None
             except (OSError, KeyError, TypeError, ValueError) as error:
                 if str(error) != last_error:

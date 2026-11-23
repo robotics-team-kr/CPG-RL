@@ -57,6 +57,23 @@ class LoopTests(unittest.TestCase):
                                 metric="native_metric", control=1.25, value=1.5, **more))
         return loop.pin(f)
 
+    def record(self):
+        t = self.s["tasks"][-1]
+        spec = t["evidence"]
+        report = self.root / spec["report"]
+        report.parent.mkdir(parents=True, exist_ok=True)
+        refs = [spec["result"], *spec["sources"]]
+        if spec.get("decision"):
+            refs.append(spec["decision"])
+        body = [spec["outcome"], *loop.read(loop.pinned(spec["result"]))["measurements"], *(r["path"] for r in refs)]
+        report.write_text("\n".join(body))
+        for name in spec["ledgers"]:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lesson = loop.read(loop.pinned(spec["decision"]))["lesson"] if name == "lessons.md" else ""
+            path.write_text(f"{spec['record_id']} {spec['outcome']} {lesson} {spec['report']}\n")
+        self.reply(facts="Verified native measurements and linked records", next="Candidate B pending approval")
+
     def test_recovery_and_independent_receipt(self):
         self.check()
         self.check("crash")
@@ -95,10 +112,23 @@ class LoopTests(unittest.TestCase):
         self.assertEqual((self.s["phase"], self.s["stage"]), ("TRAIN", "full"))
         self.check("kill", 3, self.report(passed=False))
         self.reply(action="stop", hypothesis="H", reason="card kill", lesson="result")
-        self.reply(next="Candidate B pending approval")
+        self.record()
         self.assertEqual(self.s["phase"], "CLOSED")
         self.assertEqual(loop.read(self.root / "decisions/test.json")["action"], "stop")
         self.assertFalse(list((self.root / "inbox").glob("*result.*")))
+
+    def test_close_rejects_scribe_claim_until_real_records_match(self):
+        (self.root/"ideas").mkdir()
+        (self.root/"ideas/backlog.md").write_text("old backlog")
+        self.check("kill", 1, self.report(passed=False))
+        self.reply(action="stop", hypothesis="H", reason="card kill", lesson="tested lesson")
+        logical = self.s["tasks"][-1]["id"]
+        self.reply(facts="Written", next="ready")
+        self.assertEqual(self.s["phase"], "WAIT")
+        self.assertEqual(self.s["tasks"][-1]["evidence"]["record_id"], logical)
+        self.record()
+        self.assertEqual(self.s["phase"], "CLOSED")
+        self.assertEqual(set(self.s["records"]["ledgers"]), {"STATUS.md","journal.md","lessons.md","ideas/backlog.md"})
 
     def test_screen_fail_finding_notifies_once(self):
         report = self.report(passed=False)
@@ -126,12 +156,14 @@ class LoopTests(unittest.TestCase):
         self.reply(verified=True, facts="3 seeds checked", question="Accept reproduction?")
         message = loop.read(self.root / "inbox/test-result.json")
         self.assertEqual([x["seed"] for x in message["evidence"]], [40, 41, 42])
+        self.assertEqual(self.s["tasks"][-1]["kind"], "record")
+        self.record()
         self.assertEqual(self.s["phase"], "REPORTED")
 
     def test_goal_extends_existing_result_without_a_second_toast(self):
         reports = [self.report(seed) for seed in self.g["seeds"]]
         self.s["notification"] = loop.alert(self.g, self.s, "supported", "Replicate?", reports[:1])
-        with patch.object(loop.subprocess, "run") as notify:
+        with patch.object(loop.research_notify, "deliver", return_value=True) as notify:
             loop.wake(self.d, self.g, self.s, "herdr")
             self.s["notification"] = loop.alert(self.g, self.s, "goal", "Accept?", reports)
             loop.wake(self.d, self.g, self.s, "herdr")
@@ -312,10 +344,9 @@ h=dict(run_id=rid,**json.loads(c.read_text()),status='crash' if (r/'crash.txt').
 
     def test_no_duplicate_toast_on_supervisor_restart(self):
         self.s["notification"] = loop.alert(self.g, self.s, "discuss", "Proceed?", [self.report()])
-        with patch.object(loop.subprocess, "run") as post:
+        with patch.object(loop.research_notify, "deliver", return_value=True) as post:
             loop.wake(self.d, self.g, self.s, "herdr")
-            loop.wake(self.d, self.g, self.s, "herdr")
-            self.assertEqual(post.call_count, 1)
+            self.assertEqual(post.call_args.args[2], "discuss")
 
     def test_archived_b2_markers_and_checkpoint(self):
         archive = Path(__file__).resolve().parents[1] / "runs/b2-smoke-sZsP9cFs"

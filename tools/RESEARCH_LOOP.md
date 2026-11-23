@@ -28,7 +28,7 @@ claude --plugin-dir "$PWD/.pstack/upstream/harness/pstack/claude-code" plugin li
 
 ## 승인 입력
 
-지휘자는 기존 승인에 따라 활성 run ID와 phase를 지정한다. scribe는 승인 근거를 `state/approved-runs/<run>.json`에 옮긴다. 해당 파일과 활성 상태가 일치해야 train이 작업을 수락한다. 다음은 필드 예시이며 실제 승인이나 실행 입력은 아니다.
+지휘자가 직접 지정한 활성 run과 아래의 승인 후보 목록을 모두 지원한다. 직접 지정할 때에는 기존 승인에 따라 run ID와 phase를 지정한다. scribe는 승인 근거를 `state/approved-runs/<run>.json`에 옮긴다. 해당 파일과 활성 상태가 일치해야 train이 작업을 수락한다. 다음은 필드 예시이며 실제 승인이나 실행 입력은 아니다.
 
 ```json
 {
@@ -69,12 +69,57 @@ claude --plugin-dir "$PWD/.pstack/upstream/harness/pstack/claude-code" plugin li
 
 명령 종료가 불확실하면 동일 명령을 다시 실행하기 전에 자식이 상속한 잠금과 출판된 증거를 확인한다. 파일에 예약된 Herdr 프롬프트의 송달 여부가 불확실하면 지휘자가 현재 작업의 수신 여부를 확인한다. 수신되지 않았고 작업이 종료된 경우에만 지휘 pane에서 `tools/research_loop.py retry <run> <old-task-id>`를 프로젝트 Python으로 실행해 새 task-id를 부여한다. 이미 작업 중인 Codex 담당자는 배정된 ID를 받아 프로젝트 Python으로 `tools/research_loop.py pickup <run> <task-id> worker`(또는 scribe)을 실행하고 출력된 prompt.md로 인수할 수 있다. 권한은 해당 run의 현재 대기 작업에 한정된다. 역할 셸을 직접 제어할 수 없는 경우 `--transport mailbox`는 각 작업의 `prompt.md`를 발행한 뒤 답변을 기다린다. reviewer의 별도 `delivery.md`에는 지시 직전 /clear가 명시된다.
 
-사람이 확인할 연구 결과는 `inbox/<run>-result.md` 한 건이다. 전체 seed·수치·대조값·재현 경로는 인접 JSON에 있다. 기본 전송은 내구성 있는 게시 후 Herdr 알림을 한 번 예약한다. 알림 전송 도중 시스템이 중단되면 inbox가 인수 원본이며 불확실한 토스트를 재전송하지 않는다. 승인 경계에는 별도 `inbox/<run>-approval.md`가 생긴다.
+연구 결과 요약은 `inbox/<run>-result.md`에 남긴다. goal의 세 seed, 유의미한 반박, 논의할 예외, 명시적 카드 변경 요청만 사용자에게 전달한다. 일반 선별 탈락·기술 오류·예산 대기는 운영 기록에 남는다. train 서비스는 Herdr의 실제 `shown=true` 응답을 확인한다. 표시가 비활성화되었거나 전경 클라이언트가 없는 등 명확한 거절이면 기존 지휘 pane w1:p1이 idle일 때 같은 근거와 질문을 전송한다. 마커별 본문·응답은 `notifications/<event>/`에 있다. 수락이 불확실한 전송은 `uncertain.json`에 남기고 종결을 기다린다. Herdr에는 과거 토스트의 사람 열람 여부를 조회하는 영수증이 없다.
+
+## 종결과 다음 승인 후보
+
+CLOSE와 3-seed goal 모두 마지막 측정·seed별 비교·결정의 SHA를 `runs/.research-loop/<run>/result.json`에 고정하고 scribe에게 고유한 record 작업을 준다. scribe는 `runs/<run>/report.md`에 outcome, measurements 및 증거 경로를 쓰고 journal·STATUS에 record ID·종결 상태·보고서 경로를 한 줄로 연결한다. backlog가 있으면 해당 항목도, 결정에 lesson이 있으면 lessons도 갱신한다. 서비스가 보고서의 수치, 증거 해시, 각 파일의 실제 항목을 읽어 대조한다. `state.json.records`와 `settled.json`이 인수 증거다.
+
+승인 담당자가 기존 결정의 범위를 구조화할 때 `state/approved-candidates.json`의 `candidates` 배열에 승인 레코드의 경로·SHA를 우선순위대로 넣는다. 예시는 실제 승인과 독립적이다.
+
+```json
+{"candidates":[{"path":"state/candidate-approvals/candidate-A.json","sha256":"<approval SHA>"}]}
+```
+
+`state/candidate-approvals/candidate-A.json`의 예시다.
+
+```json
+{"id":"candidate-A","idea":"A","start":"prepare",
+ "basis":{"path":"decisions/<existing-authorization>.json","sha256":"<SHA>"},
+ "card":{"path":"ideas/A.md","sha256":"<SHA>"},
+ "after":"<predecessor-run>","after_phase":"REPORTED",
+ "grant":{"path":"state/grants/<approved-run>.json","sha256":"<SHA>"}}
+```
+
+`start=card`는 reviewer CARD → worker 준비, `prepare`는 기존 카드에서 worker 준비, `ready`는 준비된 grant의 scribe 등록으로 시작한다. 구조가 바뀌면 reviewer가 준비 commit을 확인한다. `after`는 선행 run의 검증 완료를, 선택적인 `after_phase`는 CLOSED 또는 REPORTED라는 승인 조건을 표현한다. 준비만 승인된 후보는 grant를 생략하며 PREPARED에서 정지한다. 이후 독립된 실행 승인이 이미 확보되면 같은 항목에 정확한 grant 핀을 추가하고 목록 핀을 갱신한다. 실행 승인이 있는 후보는 scribe 영수증 후 자동으로 `state/approved-runs/<run>.json`에 등록되고 활성화된다. 이전 run의 `next` 문장과 backlog 순위에는 실행 권한이 없다. `NEEDS_APPROVAL`을 유지 중인 지휘 상태에서 큐는 대기한다. 활성화 시 서비스는 `state/loop.json.lock`을 사용하므로 동시에 상태를 편집하는 지휘 도구도 같은 잠금을 사용한다.
+
+후보별 업무·권한·재송달 기록은 `runs/.research-loop/handoff-<id>/`에 남는다. 서비스 재시작 시 영수증과 담당 pane 상태를 먼저 확인한다. 미확인 인계는 동일 논리 업무에 새 task-id로 송달할 수 있다. 활성 run이 없는 기동은 지휘 상태가 IDLE 또는 WAIT_APPROVED일 때 준비된 목록을 처리한다.
+
+## 학습 0회 평가 카드
+
+평가 전용 grant는 PPO 필드 대신 다음 형식을 쓴다. runtime과 driver의 commit은 각각 실제 checkout을 가리킨다. 승인된 결정·카드·설정·체크포인트는 모두 경로와 SHA로 고정한다.
+
+```json
+{"mode":"evaluation","approved":true,"run":"<run>","idea":"<idea>","commit":"<runtime commit>",
+ "decision":{"path":"decisions/<approval>.json","sha256":"<SHA>"},
+ "card":{"path":"ideas/<card>.md","sha256":"<SHA>"},"inputs":[],"seeds":[40,41,42],
+ "evaluation":{"format":"seed_reports","driver":{"worktree":".","commit":"<driver commit>",
+ "path":"tools/<native evaluation>.py","sha256":"<SHA>"},
+ "argv":["--run","{run}","--output","{output}"],"marker":"SCREEN_DONE {run}","output":"screen/result.json"}}
+```
+
+파일 `output`은 `runs/<run>/` 아래이며 기존 결과를 덮어쓰지 않는다. `seed_reports`는 네이티브 결과의 run_id와 모든 seed의 metric/value/control을 검증한다. goal은 서로 다른 세 seed의 passed=true와 scribe 검증을 요구한다. 카드가 판정을 위임한 경우 review로 넘긴다. 이 모드는 train·health 진입점 없이 승인된 평가 Python만 호출한다. 그 Python 자체의 동작은 승인된 소스에 따른다.
+
+기존 I1의 형식은 `i1_screen`, worktree `../CPG-RL-I1-tension`, 드라이버 `tools/i1_tension.py`, argv `["screen"]`, marker `I1_SCREEN_DONE {run} 63/63`, output `screen/screen.json`이다. run ID는 `I1-tension-<driver commit 앞 12자리>`다. 원 도구가 산출한 승인 기준 측정 `runs/<run>/smoke/reference.json`, 시나리오, 나머지 입력과 변경된 runtime 소스를 inputs에 고정한다. 세 seed의 63개 고유 셀, 원본 CSV·manifest·종료 마커를 대조한다. scribe가 카드의 세 기준에 필요한 수치를 정리하고 reviewer가 카드로 판정한다. 현재 프로토콜 변경은 여전히 사용자 승인 대기다.
+
+## 커밋 후 worker 자동 송달 스모크
+
+지휘자가 worker idle을 확인한 뒤 유휴 w1:p5에서 `bash tools/smoke_b2.sh --loop --request-id <새 키> --at <커밋>`를 보낸다. 첫 호출은 `b2-loop-<새 키>`를 생성한다. 같은 명령을 다시 보내면 중단한 작업을 잇거나 기존 증거를 검증한다. 이름이 있는 스모크는 worker 수동 pickup을 막고 Herdr의 w1:p3 송달 응답과 worker 영수증을 확인한다. `implementation.json`에는 커밋·실제 소스 SHA, `smoke-result.json`에는 자동 송달·최종 health·체크포인트가 남는다.
 
 ## 격리 검증
 
 ```sh
-.venv/bin/python -m unittest discover -s tests -p test_research_loop.py -v
+.venv/bin/python -m unittest discover -s tests -p 'test_research*.py' -v
 ```
 
 테스트는 임시 디렉터리의 모의 프로세스·역할별 영수증으로 재시작, 중복, 예산, 복구, 승격, 확인과 알림을 검사한다. 기존 B2가 있으면 실제 로그와 체크포인트 SHA도 읽어 대조한다. 새 PPO·health·실제 pane 인계의 근거는 맨 위 스모크가 생성한 run에 있다.
