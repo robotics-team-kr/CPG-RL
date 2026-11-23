@@ -2,6 +2,10 @@
 # Run from the repository root in the designated training shell.
 set -euo pipefail
 [[ ${HERDR_PANE_ID:-} == w1:p5 ]] || { echo "Use the train shell w1:p5" >&2; exit 2; }
+if [[ ${1:-} == --loop ]]; then
+    shift
+    exec .venv/bin/python tools/research_loop.py smoke "$@"
+fi
 mkdir -p runs
 directory=$(mktemp -d runs/b2-smoke-XXXXXXXX)
 id=${directory##*/}

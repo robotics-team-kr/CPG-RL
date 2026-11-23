@@ -76,7 +76,19 @@ def match_card(rules, evidence):
     return None, None, pending
 
 
-def inspect_run(directory, card=None, report=None):
+def reward_tail(rewards, chunk, previous):
+    tail = [event for event in rewards if chunk["start"] <= event.step < chunk["step"]]
+    start = chunk["start"]
+    for earlier in reversed(previous):
+        if len(tail) >= 20 or earlier["step"] != start:
+            break
+        _, samples, _ = training_metrics(earlier)
+        tail = [e for e in samples if earlier["start"] <= e.step < start] + tail
+        start = earlier["start"]
+    return tail[-20:]
+
+
+def inspect_run(directory, card=None, report=None, previous=None):
     manifest = json.loads((directory / "run.json").read_text())
     chunks = completed_chunks(directory)
     chunk = chunks[-1] if chunks else None
@@ -116,7 +128,7 @@ def inspect_run(directory, card=None, report=None):
     if latest.get("Policy/mean_std", 1) <= 0:
         return dict(result, status="unstable", reason="nonpositive Policy/mean_std")
     # Advisory only. Require twenty consecutive logged updates at the same reward.
-    tail = rewards[-20:]
+    tail = rewards[-20:] if previous is None else reward_tail(rewards, chunk, previous)
     if (len(tail) == 20 and tail[-1].step == chunk["step"] - 1 and
             all(v.step == tail[0].step + i and v.value == tail[0].value for i, v in enumerate(tail))):
         return dict(result, status="plateau", reason="Train/mean_reward unchanged for 20 updates")
@@ -130,6 +142,7 @@ def main():
     run.add_argument("--run-dir", type=Path, help="Existing workspace run directory")
     parser.add_argument("--card", type=Path)
     parser.add_argument("--report", type=Path, help="Existing evaluation JSON for the current checkpoint")
+    parser.add_argument("--previous-chunks", type=Path, help="Verified contiguous checkpoint lineage for the reward trend")
     args = parser.parse_args()
     if args.run_id is not None and (not args.run_id or Path(args.run_id).name != args.run_id or args.run_id == ".."):
         parser.error("--run-id must be a single directory name")
@@ -137,7 +150,8 @@ def main():
     if not (directory / "run.json").is_file():
         parser.error(f"No workspace run manifest in {directory}")
     with FileLock(directory / ".health.lock"):
-        result = inspect_run(directory, args.card, args.report)
+        previous = json.loads(args.previous_chunks.read_text()) if args.previous_chunks else None
+        result = inspect_run(directory, args.card, args.report, previous)
         write_json(directory / "health.json", result)
     print(json.dumps(result), flush=True)
 
