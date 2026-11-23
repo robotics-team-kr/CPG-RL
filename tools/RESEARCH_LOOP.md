@@ -95,6 +95,32 @@ CLOSE와 3-seed goal 모두 마지막 측정·seed별 비교·결정의 SHA를 `
 
 후보별 업무·권한·재송달 기록은 `runs/.research-loop/handoff-<id>/`에 남는다. 서비스 재시작 시 영수증과 담당 pane 상태를 먼저 확인한다. 미확인 인계는 동일 논리 업무에 새 task-id로 송달할 수 있다. 활성 run이 없는 기동은 지휘 상태가 IDLE 또는 WAIT_APPROVED일 때 준비된 목록을 처리한다.
 
+### 조건부 후보를 미리 등록하는 예
+
+아래 두 객체는 **준비 전용 예시**다. 승인 범위의 출처는 `inbox/0-b2verify-scribe.md`, 판정 원문은 `ideas/I1-tension.md` §7·§9·§10, `ideas/backlog.md` 및 `docs/research/experiment_log.ko.md` §45 단계 표다. I1의 공칭 높이 변경은 승인 대기이고 예정 SCREEN은 0/63셀이다. 아래 예에서 I1의 ID와 해시는 이 카드 버전에만 해당한다.
+
+```json
+{"id":"i2-after-i1","idea":"I2-warmup","start":"card",
+ "basis":{"path":"inbox/0-b2verify-scribe.md","sha256":"6d927fd51d2f39f3dbcdf83c50cd7a1b571e58d1f855a5747eb3f11f645e26e9"},
+ "requires":[{"run":"I1-tension-a1b08f9b3f0a","card":{"path":"ideas/I1-tension.md","sha256":"cf9260e7382562db67dcb610cf4237a0f9587d34210c0ebacfb58f8593a3009b"},
+              "gates":["i1-1","i1-2","i1-3"]}],
+ "readiness":["synthetic-trace","stage-batch","iteration-time","b2-exit-zero"]}
+```
+
+```json
+{"id":"i3-after-i2","idea":"I3-objective","start":"card",
+ "basis":{"path":"inbox/0-b2verify-scribe.md","sha256":"6d927fd51d2f39f3dbcdf83c50cd7a1b571e58d1f855a5747eb3f11f645e26e9"},
+ "requires":[{"candidate":"i2-after-i1","gates":["i2-lambda","i2-final-task","i2-falls"]}]}
+```
+
+1. scribe는 기존 승인에 따라 각 객체를 `state/candidate-approvals/<id>.json`에 등록하고 그 파일의 경로·SHA-256을 목록에 넣는다. 현재 hold에서는 역할 송달도 없다. 카드나 run이 바뀌면 기존 증거를 재사용해 승인한 것으로 간주할 수 없다. 변경이 승인된 후 새 ID와 그에 맞는 핀·후속 참조를 사용한다. 기존에 `after`만 쓰는 큐의 종결 후 인계는 그대로 쓸 수 있다.
+2. `i1-1/2/3`은 원 카드 §7의 ①·②·③이다. ①은 완주 차 CI 하한과 세 seed의 평지 에너지 방향, ②는 세 교란 중 하나 이상의 넘어짐, ③은 **실측** task 기준의 0.95배를 만족하는 높이에서 더 낮은 에너지를 확인한다. scribe가 원자료의 수치와 대조값을 요약하고 reviewer가 카드와 63셀 원자료에 각 판정을 묶는다. 종결 시 `decisions/<run>.json`과 서비스 `result.json`에 카드 핀과 `gates`가 남는다. `CLOSED`는 명시적인 `action=advance`, `REPORTED`는 `action=goal`이어야 하며, 양쪽 모두 해당 기준 각각에 `passed=true`, 판단 이유와 검증 가능한 측정 핀이 필요하다.
+3. I1 통과 후 I2의 CARD·준비에서 worker는 0″의 합성 trace 분화 분석 검증, stage 묶음 스크립트, 실측 iteration당 시간, 별도 B2의 종료코드 0을 기존 자료와 대조한다. 최초 B2 종료 증거는 `inbox/0-b2verify-scribe.md`에 있다. 준비 JSON에 인수받은 `requires` 영수증과 `checks`를 쓴다. 각 ID의 값은 `{"passed":true,"reason":"<측정값과 근거>","sources":[{"path":"<원자료>","sha256":"<실측 SHA>"}]}`다. scribe가 독립 확인한 뒤 `PREPARED`에서 실행 grant를 기다린다. 준비용 명령이나 파일명만으로 통과 처리하지 않는다.
+4. I3의 참조는 실제 활성화된 I2 후보의 승인 grant에서 run·과학 카드 핀을 가져온다. PPO의 과학 카드는 `inputs`에 `ideas/I2-warmup.md`를 핀한다. I2의 seed 40, warm-up 0 대 10 비교에서 채택할 설정에 대해 λ가 상한 20에 붙지 않음, 마지막 task ≥ 0.95 × 기준, 넘어짐 ≤ base를 원자료로 판정한다. 두 조건 모두 실패하면 I3은 대기한다. 결과가 여러 run에 흩어져 있으면 승인된 카드 비교 결과에 양쪽 근거를 연결해야 한다. 개별 arm의 종료만으로 다음 카드를 열 수 없다. I3의 s40 선별·나머지 seed 진행 기준은 원 카드 절차를 따른다.
+5. 조건을 만족하고 실제 실행 grant가 이미 있으면 등록 담당자는 그 핀을 같은 준비 후보에 추가할 수 있다. 서비스가 scribe 확인 후 활성화한다. 후보를 등록하거나 정상 종결을 기록하는 것만으로 실행 권한이 생기지 않는다.
+
+현재 I2의 카드와 실행 grant는 준비 전이다. I2 준비 담당자는 seed 40에서 두 warm-up 조건을 실행할 구현·호출 규약과 두 조건의 대조 근거를 확인한다.
+
 ## 학습 0회 평가 카드
 
 평가 전용 grant는 PPO 필드 대신 다음 형식을 쓴다. runtime과 driver의 commit은 각각 실제 checkout을 가리킨다. 승인된 결정·카드·설정·체크포인트는 모두 경로와 SHA로 고정한다.
@@ -117,6 +143,14 @@ CLOSE와 3-seed goal 모두 마지막 측정·seed별 비교·결정의 SHA를 `
 지휘자가 worker idle을 확인한 뒤 유휴 w1:p5에서 `bash tools/smoke_b2.sh --loop --request-id <새 키> --at <커밋>`를 보낸다. 첫 호출은 `b2-loop-<새 키>`를 생성한다. 같은 명령을 다시 보내면 중단한 작업을 잇거나 기존 증거를 검증한다. 이름이 있는 스모크는 worker 수동 pickup을 막고 Herdr의 w1:p3 송달 응답과 worker 영수증을 확인한다. `implementation.json`에는 커밋·실제 소스 SHA, `smoke-result.json`에는 자동 송달·최종 health·체크포인트가 남는다.
 
 ## 격리 검증
+
+커밋과 실제 로드된 소스를 대조하는 B2는 지휘자가 worker idle 후 시작한다. 기존 유휴 `serve`가 w1:p5를 점유할 때는 지휘 pane의 명령 환경에서 `.venv/bin/python tools/idle_serve.py`를 실행한다. 이 명령은 원 작업경로, 서비스 잠금 소유자·전경 명령·부모 셸과 승인 상태를 확인한다. `IDLE_SERVE_STOPPED`와 기존 train 셸 프롬프트를 확인한 경우에만 그 셸에서 아래를 실행한다. `<id>`는 이번 요청에만 발급한 키, `<commit>`은 전체 커밋 SHA이다.
+
+```sh
+.venv/bin/python tools/committed_smoke.py --request-id <id> --at <commit>
+```
+
+같은 명령을 다시 실행하면 동일 체크아웃에서 재개하거나 완료 증거를 재검증한다. 실제 송달 영수증과 run 기록은 `.pstack/committed-smokes/<id>/runs/.research-loop/b2-loop-<id>/`, 역할별 inbox는 해당 체크아웃의 `inbox/`에 남는다. `committed-sources.json`은 supervisor와 train·health 프로세스가 로드한 경로·SHA 및 Git blob을 연결한다. `B2_COMMITTED_OK b2-loop-<id> <commit>`이 완료 마커다. 원 체크아웃의 `.venv/bin/python tools/research_loop.py serve`로 복귀한 후 새 출력의 `LOOP_WAIT_APPROVED`를 확인한다.
 
 ```sh
 .venv/bin/python -m unittest discover -s tests -p 'test_research*.py' -v

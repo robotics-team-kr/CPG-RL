@@ -8,6 +8,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import time
@@ -290,7 +291,13 @@ def analyze(d, g, s, probe=False):
         write_json(launch, plan)
     physical, count = plan["physical"], plan["count"]
     run = ROOT / "runs" / physical
-    code = once(folder, "train", plan["argv"])
+    train_cmd = plan["argv"]
+    trace_commit = g.get("fixture") and os.environ.get("CPG_B2_SMOKE_REV")
+    if trace_commit:
+        require(trace_commit == g["revision"], "Smoke instrumentation revision changed")
+        from tools.committed_smoke import instrument
+        train_cmd = instrument(ROOT, train_cmd, folder / "train-sources.json")
+    code = once(folder, "train", train_cmd)
     seen = markers(folder / "train.log")
     step = s["step"] + count
     done = (set(seen) == {f"CHUNK_DONE {step}", "RUN_FINISHED"} and seen[-1] == "RUN_FINISHED"
@@ -311,6 +318,8 @@ def analyze(d, g, s, probe=False):
         cmd += ["--previous-chunks", str(lineage)]
     before_eval = folder / "training-health.json"
     if not before_eval.exists():
+        if trace_commit:
+            cmd = instrument(ROOT, cmd, folder / "health-sources.json")
         subprocess.run(cmd, cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
         write_json(before_eval, read(run / "health.json"))
     observed = read(before_eval)
@@ -491,6 +500,8 @@ INSTRUCTIONS = {
     "eval_judge": "scribe 요약과 지정 카드로 평가 완료 판정. action=stop|goal|revise_env, reason을 명시. "
                   "stop이면 hypothesis/lesson 포함. goal은 seed 3개가 각각 카드 기준을 충족한 근거를 seed_results에 "
                   "문자열 seed키, {passed:true,reason:카드 근거,source:해당 seed의 비교 핀} 값으로 작성하고 question을 지정한다. 카드 변경은 question 필수.",
+    "goal_gates": "세 seed의 goal은 이미 독립 확인했다. 과학 카드와 scribe 요약으로 후속 후보의 각 기준을 "
+                  "별도 판정하여 gates와 reason을 반환한다. 기준 미충족은 passed=false로 기록한다.",
     "record": "evidence의 result JSON을 읽고 report 경로에 실제 결과·수치·근거를 기록. report 안에 result와 sources의 경로를 넣어라. "
               "decision이 있으면 report에 decision 경로도 넣고, outcome·measurements를 그대로 적어라. 각 ledgers 파일에 record_id, outcome, report 경로를 포함한 한 줄을 추가·갱신한다. decision의 lesson은 lessons에 기록. "
               "facts에 결과를 요약하고 next에는 승인 후보/대기 근거를 쓰라. 인계와 실행 권한 대조는 서비스가 수행한다.",
@@ -528,14 +539,8 @@ def sha_token(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def dispatch(d, g, s, transport):
-    t = s["tasks"][-1]
-    folder = task_path(d, t)
-    folder.mkdir(parents=True, exist_ok=True)
+def task_brief(g, s, t):
     owner, kind = t["owner"], t["kind"]
-    if g.get("fixture") and owner == "reviewer":
-        hold(s, "Unexpected scientific review in isolated B2 smoke")
-        return True
     facts = t["evidence"]
     # The scientific reviewer gets only the scribe summary and explicitly named material.
     if owner == "reviewer" and not kind.startswith("queue_"):
@@ -546,10 +551,38 @@ def dispatch(d, g, s, transport):
             facts["comparisons"] = t["evidence"]["comparisons"]
             facts["seeds"] = t["evidence"]["seeds"]
     brief = {**t, "evidence": facts, "instruction": INSTRUCTIONS[kind]}
+    if not g.get("fixture") and kind in {"check", "eval_facts", "confirm", "eval_judge", "close", "goal_gates"}:
+        gates = t.get("gate_ids") or research_queue.requested_gates(ROOT, WORK, g)
+        if gates:
+            brief["gate_ids"] = gates
+            brief["scientific_card"] = research_queue.scientific_card(g)
+            if owner == "scribe":
+                brief["instruction"] += " gate_ids별로 지정 카드의 비교값·재현 자료 경로를 facts에 남긴다."
+            else:
+                brief["gate_sources"] = gate_sources(t["evidence"], s.get("confirmations", []))
+                brief["instruction"] += (
+                    " gate_ids 각각을 scientific_card 원문으로 판정한다. gates는 ID별 "
+                    "{passed:bool,reason:카드 조항과 실측 대조값,sources:[gate_sources의 해당 원자료 핀]}이다.")
+                if kind != "goal_gates":
+                    brief["instruction"] += (" 정상 SCREEN에서 후속 카드 기준이 모두 충족되면 action=advance와 "
+                                            "hypothesis/reason/lesson을 쓸 수 있다. 실패·중단·자료 누락은 통과 처리하지 않는다.")
     if owner == "reviewer":
         brief.pop("recovery", None)
-    if not (folder / "task.json").exists():
-        write_json(folder / "task.json", brief)
+    return brief
+
+
+def dispatch(d, g, s, transport):
+    t = s["tasks"][-1]
+    folder = task_path(d, t)
+    folder.mkdir(parents=True, exist_ok=True)
+    owner, kind = t["owner"], t["kind"]
+    if g.get("fixture") and owner == "reviewer":
+        hold(s, "Unexpected scientific review in isolated B2 smoke")
+        return True
+    assignment = folder / "task.json"
+    if not assignment.exists():
+        write_json(assignment, task_brief(g, s, t))
+    brief = read(assignment)
     reply = folder / "reply.json"
     if reply.exists():
         r = read(reply)
@@ -567,6 +600,8 @@ def dispatch(d, g, s, transport):
                 request(s, owner, kind, t["evidence"])
                 s["tasks"][-1].update(retry_count=t.get("retry_count", 0) + 1, correction=str(error),
                                       logical_id=t.get("logical_id", t["id"]))
+                if brief.get("gate_ids"):
+                    s["tasks"][-1]["gate_ids"] = brief["gate_ids"]
 
         return True
     if (folder / "sent.json").exists():
@@ -577,13 +612,16 @@ def dispatch(d, g, s, transport):
     if kind in {"repair", "diagnose"}:
         sharpen = (f"Apply {PLUGIN}/skills/sharpen/SKILL.md to this exact incident. "
                    "Use the assigned evidence and independent test; preserve the approved scope. ")
+    scoped_dir = shlex.quote(str(ROOT))
+    reply_command = shlex.join([sys.executable, str(Path(__file__).resolve()), "reply", str(folder)])
     prompt = (f"Read {MODE}/worker.md before anything else.\n"
-              f"Goal: {INSTRUCTIONS[kind]}\nRead {MODE}/SKILL.md, {MODE}/playbooks/autopilot-full.md and {folder}/task.json. "
+              f"Goal: {brief['instruction']}\nRead {MODE}/SKILL.md, {MODE}/playbooks/autopilot-full.md and {folder}/task.json. "
               f"{sharpen}Owner={owner}, task={t['id']}. 상위 권한은 기존 카드·지휘 승인으로 한정. "
               "eval/·과학 기준 변경, 임의 코드 실행 승인, 외부 PR·merge 금지. "
               + ("격리 B2 고장 주입이다. b2-invalid 인자 제거가 교정이다. 코드·연구 기록 수정을 하지 마라. " if g.get("fixture") else "") +
-              f"Write back from your pane using {sys.executable} {Path(__file__).resolve()} reply "
-              f"{folder} --token {token} --result 'RESULT: OK' --data '{{...}}' (set actual RESULT and required fields). "
+              f"Resolve relative evidence in {scoped_dir}. Use this checkout as cwd and PYTHONPATH for local checks. "
+              f"Write back from your pane using cd {scoped_dir} && PYTHONPATH={scoped_dir} {reply_command} "
+              f"--token {token} --result 'RESULT: OK' --data '{{...}}' (set actual RESULT and required fields). "
               "이 명령이 inbox 첫 줄과 상세 경로를 쓴다. 완료 후 멈춰라.")
     if owner == "reviewer" and transport == "mailbox":
         publish(folder / "delivery.md", "지휘자는 reviewer에게 /clear를 보낸 직후 prompt.md를 전달한다.\n")
@@ -638,10 +676,55 @@ def checkpoint_lr(ref):
     return lr
 
 
-def decision(s, data):
+def gate_sources(event, confirmations):
+    """Only measured inputs from the current SCREEN/confirmation may support a card verdict."""
+    refs = []
+    for ref in [event.get("raw"), event.get("report"), *event.get("comparisons", []), *confirmations]:
+        if ref and ref not in refs:
+            refs.append(ref)
+        if ref and ref != event.get("raw"):
+            native = read(pinned(ref)).get("source")
+            if native and native not in refs:
+                pinned(native)
+                refs.append(native)
+    return refs
+
+
+def card_verdict(d, g, s, t, data, action):
+    """Persist only the assigned card's decisions against the run's actual measured inputs."""
+    brief = read(task_path(d, t) / "task.json")
+    wanted = brief.get("gate_ids", [])
+    gates = data.get("gates")
+    require(wanted and isinstance(gates, dict) and set(gates) == set(wanted),
+            "Return one evidence-bound verdict for each assigned card gate")
+    card = research_queue.scientific_card(g)
+    require(brief["scientific_card"] == card and pinned(card) == ROOT / "ideas" / (g["idea"] + ".md"),
+            "Missing approved scientific card revision")
+    ev = s["history"][-1]
+    allowed = gate_sources(ev, s["confirmations"])
+    for key, row in gates.items():
+        require(isinstance(row, dict) and set(row) == {"passed", "reason", "sources"} and
+                type(row["passed"]) is bool and isinstance(row["reason"], str) and row["reason"].strip() and
+                isinstance(row["sources"], list) and row["sources"] and all(ref in allowed for ref in row["sources"]),
+                f"Missing measured evidence or card judgment for {key}")
+        for ref in row["sources"]:
+            pinned(ref)
+        if g.get("evaluation", {}).get("format") == "i1_screen":
+            require(ev["raw"] in row["sources"], "I1 card judgments must reference the native 63-cell result")
+    if action == "advance":
+        require(all(row["passed"] for row in gates.values()) and ev["status"] == "ok" and
+                ((t["kind"] == "eval_judge" and ev.get("verdict") == "review") or
+                 (t["kind"] == "close" and ev.get("report") and read(pinned(ev["report"])).get("passed") is True)),
+                "A failed or incomplete SCREEN cannot advance")
+    return {"gates": gates, "card": card}
+
+
+def decision(s, data, action="stop", verdict=None):
     path = ROOT / "decisions" / (s["run"] + ".json")
-    payload = dict(action="stop", changes=[], hypothesis=data["hypothesis"], reason=data["reason"], lesson=data["lesson"],
+    payload = dict(action=action, changes=[], hypothesis=data.get("hypothesis"), reason=data["reason"], lesson=data.get("lesson"),
                    run=s["run"], step=s["tasks"][-1]["step"], task=s["tasks"][-1].get("logical_id", s["tasks"][-1]["id"]))
+    if verdict:
+        payload.update(verdict)
     require(not path.exists() or read(path) == payload, f"Existing decision: {path}")
     if not path.exists():
         write_json(path, payload)
@@ -731,9 +814,14 @@ def start_record(d, g, s, outcome, decision_ref=None):
     require(sources, "Cannot close without measured evidence")
     for ref in sources:
         pinned(ref)
+    verdict = {}
     if decision_ref:
         record = read(pinned(decision_ref))
         require(record["run"] == g["run"] and record["step"] == latest["step"], "Decision does not match final evidence")
+        if "gates" in record:
+            verdict = {"card": record["card"], "gates": record["gates"]}
+            for row in record["gates"].values():
+                sources.extend(ref for ref in row["sources"] if ref not in sources)
     measurements = [f"{g['run']} step={latest['step']} status={latest['status']}"]
     for ref in sources:
         if ref not in [latest.get("report"), *latest.get("comparisons", []), *s.get("confirmations", [])]:
@@ -742,7 +830,7 @@ def start_record(d, g, s, outcome, decision_ref=None):
         if {"seed", "metric", "value", "control"} <= set(row):
             measurements.append(f"s{row['seed']} {row['metric']}={row['value']} control={row['control']}")
     evidence = dict(run=g["run"], idea=g["idea"], step=latest["step"], outcome=outcome, measurements=measurements,
-                    sources=sources, decision=decision_ref, notification=s.get("notification"))
+                    sources=sources, decision=decision_ref, notification=s.get("notification"), **verdict)
     path = d / "result.json"
     require(not path.exists() or read(path) == evidence, "Conflicting run result")
     if not path.exists():
@@ -812,11 +900,13 @@ def reconcile_launch(d, s, phase, action, evidence):
 
 
 def close_result(d, g, s, ev, data):
-    require(data["action"] == "stop" and "lesson" in data and all(data.get(k) for k in ("reason", "hypothesis")),
-            "L7 requires a complete stop decision")
+    action = data["action"]
+    require(action in {"stop", "advance"} and "lesson" in data and all(data.get(k) for k in ("reason", "hypothesis")),
+            "L7 requires a complete card decision")
+    verdict = card_verdict(d, g, s, s["tasks"][-1], data, action) if action == "advance" else None
     if data.get("finding") in {"refuted", "discuss"}:
         s["notification"] = alert(g, s, data["finding"], data["question"], ev.get("comparisons") or ([ev["report"]] if ev.get("report") else []))
-    start_record(d, g, s, "CLOSED", decision(s, data))
+    start_record(d, g, s, "CLOSED", decision(s, data, action, verdict))
 
 
 def consume(d, g, s, t, result, data):
@@ -846,12 +936,14 @@ def consume(d, g, s, t, result, data):
                         isinstance(row.get("reason"), str) and row["reason"].strip() and read(pinned(ref))["seed"] == seed,
                         "Goal requires positive, evidence-bound scientific verdicts for every seed")
             s["confirmations"] = ev["comparisons"]
+            named = read(task_path(d, t) / "task.json").get("gate_ids")
+            verdict = card_verdict(d, g, s, t, data, "goal") if named or data.get("gates") else None
+            ref = decision(s, data, "goal", verdict) if verdict else None
             s["notification"] = alert(g, s, "goal", data["question"], ev["comparisons"])
-            start_record(d, g, s, "REPORTED")
+            start_record(d, g, s, "REPORTED", ref)
         elif data["action"] == "revise_env":
             card_change(s, g, t, data)
         else:
-            require(data["action"] == "stop", "Unsupported evaluation verdict")
             close_result(d, g, s, ev, data)
     elif result == "RESULT: NEEDS_APPROVAL" and data.get("action") == "revise_env":
         card_change(s, g, t, data)
@@ -910,6 +1002,10 @@ def consume(d, g, s, t, result, data):
             hold(s, "Approval required for " + str(action))
     elif kind == "close":
         close_result(d, g, s, ev, data)
+    elif kind == "goal_gates":
+        require(data.get("reason"), "Describe the card decision")
+        verdict = card_verdict(d, g, s, t, data, "goal")
+        start_record(d, g, s, "REPORTED", decision(s, data, "goal", verdict))
     elif kind == "record":
         require(data.get("next"), "Missing next approved candidate or reason none is available")
         s.update(phase=ev["outcome"], records=verify_records(g, ev, data), next_candidate=data["next"])
@@ -920,7 +1016,12 @@ def consume(d, g, s, t, result, data):
                 len(set(g["seeds"])) == 3, "Missing distinct confirmed seeds")
         if data.get("verified") is True and all(r["passed"] is True for r in seeds):
             s["notification"] = alert(g, s, "goal", data["question"], s["confirmations"])
-            start_record(d, g, s, "REPORTED")
+            named = read(task_path(d, t) / "task.json").get("gate_ids")
+            if named:
+                request(s, "reviewer", "goal_gates", s["history"][-1])
+                s["tasks"][-1]["gate_ids"] = named
+            else:
+                start_record(d, g, s, "REPORTED")
         else:
             request(s, "reviewer", "close", s["history"][-1])
 

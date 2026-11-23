@@ -34,9 +34,9 @@ run, dest = sys.argv[1:]
 p = Path(dest)
 p.parent.mkdir(parents=True, exist_ok=True)
 if p.exists(): raise RuntimeError('duplicate native SCREEN')
-goal = run == 'replicate'
-rows = [dict(seed=s, metric='native', value=s, control=2, passed=goal) for s in (3, 4, 5)]
-p.write_text(json.dumps(dict(run_id=run, results=rows, verdict='goal' if goal else 'screen_fail')))
+verdict = {'replicate':'goal', 'card-check':'review'}.get(run, 'screen_fail')
+rows = [dict(seed=s, metric='native', value=s, control=2, passed=verdict != 'screen_fail') for s in (3, 4, 5)]
+p.write_text(json.dumps(dict(run_id=run, results=rows, verdict=verdict)))
 print('SCREEN_DONE', run)
 """)
         self.basis = self.root / "decisions/test-authority.json"
@@ -132,6 +132,11 @@ print(json.dumps({'result':result}))
                 data.update(verified=True, question="Accept reproduced fixture?")
             elif task["kind"] == "close":
                 data.update(action="stop", reason="screen failed", hypothesis="fixture", lesson="fixture lesson")
+            elif task["kind"] == "eval_judge":
+                gates = loop.read(f/"task.json")["gate_ids"]
+                data.update(action="advance", reason="fixture card comparisons passed", hypothesis="fixture",
+                            lesson="fixture lesson", gates={k:dict(passed=True, reason="s3=3 vs control 2",
+                            sources=[ev["raw"]]) for k in gates})
             else:
                 self.fail(task["kind"])
             cmd = (f/"prompt.md").read_text()
@@ -160,6 +165,30 @@ print(json.dumps({'result':result}))
         self.assertIn("Accept reproduced fixture?", notices[0])
         self.assertTrue((self.work/"replicate/notifications/goal/delivered.json").is_file())
         self.assertFalse(list(self.work.glob("*/attempt-*/chunk/train.log")))
+
+    def test_future_card_reference_drives_actual_role_review_then_activates_successor(self):
+        self.card = self.root / "ideas/card-check.md"
+        self.card.write_text("compare the fixture measurement to its control")
+        prior = self.candidate("card-check")
+        successor = self.candidate("replicate")
+        file = loop.pinned(successor)
+        approved = loop.read(file)
+        approved["requires"] = [{"candidate":"card-check", "gates":["compare-to-control"]}]
+        loop.write_json(file, approved)
+        loop.write_json(self.root/"state/approved-candidates.json", {"candidates":[prior, loop.pin(file)]})
+        with patch.object(loop.time, "sleep", self.answer_roles):
+            for _ in range(28):
+                loop.serve_once("herdr")
+                self.answer_roles()
+        closure = loop.read(self.work/"card-check/result.json")
+        handed = loop.read(self.work/"handoff-replicate/state.json")
+        self.assertEqual((handed["phase"], handed["active_run"]), ("ACTIVATED", "replicate"))
+        proof, = handed["requires"]
+        self.assertEqual((closure["gates"], proof["decision"], proof["run"]),
+                         (proof["gates"], closure["decision"], "card-check"))
+        self.assertEqual(loop.read(loop.pinned(proof["decision"]))["action"], "advance")
+        self.assertEqual(proof["card"], loop.pin(self.card))
+        self.assertFalse((self.root/"inbox/card-check-result.json").exists())
 
     def test_hidden_toast_falls_back_to_conductor_and_timeout_is_not_resent(self):
         d = self.work/"fake"

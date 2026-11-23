@@ -160,6 +160,74 @@ class LoopTests(unittest.TestCase):
         self.record()
         self.assertEqual(self.s["phase"], "REPORTED")
 
+    def named_card(self):
+        card = self.root / "ideas/dummy.md"
+        card.parent.mkdir()
+        card.write_text("fixture scientific card")
+        self.g["card"] = loop.pin(card)
+        gate_ids = ["comparison", "replication"]
+        mock = patch.object(loop.research_queue, "requested_gates", return_value=gate_ids)
+        mock.start()
+        self.addCleanup(mock.stop)
+        return gate_ids
+
+    def test_native_card_review_binds_each_verdict_to_card_and_run_sources(self):
+        names = self.named_card()
+        native = self.root / "native.json"
+        loop.write_json(native, {"comparison": 1.5, "baseline": 1.25})
+        raw = loop.pin(native)
+        self.g["evaluation"] = {"format": "i1_screen"}
+        comparisons = [self.report(i, source=raw) for i in self.g["seeds"]]
+        event = dict(status="ok", step=0, raw=raw, seeds=self.g["seeds"], comparisons=comparisons, verdict="review")
+        loop.request(self.s, "scribe", "eval_facts", event)
+        self.reply(verified=True, facts="Measured 1.5 versus 1.25 in native.json")
+        self.assertEqual(self.s["tasks"][-1]["kind"], "eval_judge")
+        rows = {k: dict(passed=True, reason="1.5 vs 1.25 in fixture", sources=[raw]) for k in names}
+        decision = dict(action="advance", reason="fixture criteria met", lesson="fixture", hypothesis="fixture")
+        self.reply(**decision, gates={names[0]: rows[names[0]]})
+        self.assertIn("card gate", self.s["tasks"][-1]["correction"])
+        rows[names[1]]["sources"] = [comparisons[0]]
+        self.reply(**decision, gates=rows)
+        self.assertIn("native 63-cell", self.s["tasks"][-1]["correction"])
+        rows[names[1]]["sources"] = [raw]
+        self.reply(**decision, gates=rows)
+        self.record()
+        result = loop.read(loop.pinned(self.s["records"]["result"]))
+        verdict = loop.read(loop.pinned(result["decision"]))
+        self.assertEqual(verdict["action"], "advance")
+        self.assertEqual((result["gates"], verdict["gates"]), (rows, rows))
+        self.assertEqual(result["card"], self.g["card"])
+        self.assertEqual(result["run"], self.s["run"])
+        self.assertFalse((self.root / "inbox/test-result.json").exists())
+
+    def test_failed_native_screen_rejects_claimed_advance(self):
+        names = self.named_card()
+        report = self.report(passed=False)
+        self.check("ok", 2, report)
+        gates = {k: dict(passed=True, reason="claimed pass", sources=[report]) for k in names}
+        self.reply(action="advance", gates=gates, reason="claim", hypothesis="fixture", lesson="fixture")
+        self.assertIn("cannot advance", self.s["tasks"][-1]["correction"])
+        self.assertFalse((self.d / "result.json").exists())
+        self.reply(action="stop", reason="failed screen", hypothesis="fixture", lesson="fixture")
+        self.assertNotIn("gates", loop.read(self.d / "result.json"))
+
+    def test_successful_goal_does_not_assume_successor_gates_passed(self):
+        names = self.named_card()
+        self.g["confirm"] = {"script": self.ref}
+        self.check("goal", 2)
+        refs = [self.report(seed) for seed in self.g["seeds"]]
+        self.s["confirmations"] = refs
+        loop.tick(self.d, self.g, self.s, "mailbox")
+        self.reply(verified=True, facts="three confirmed seeds", question="Accept reproduction?")
+        self.assertEqual(self.s["tasks"][-1]["kind"], "goal_gates")
+        gates = {k: dict(passed=i == 0, reason="fixture measured comparison", sources=refs)
+                 for i, k in enumerate(names)}
+        self.reply(reason="one separate dependency failed", gates=gates)
+        self.record()
+        result = loop.read(self.d / "result.json")
+        self.assertEqual(result["outcome"], "REPORTED")
+        self.assertIs(result["gates"]["replication"]["passed"], False)
+
     def test_goal_extends_existing_result_without_a_second_toast(self):
         reports = [self.report(seed) for seed in self.g["seeds"]]
         self.s["notification"] = loop.alert(self.g, self.s, "supported", "Replicate?", reports[:1])
