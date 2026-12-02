@@ -43,7 +43,7 @@ def evaluate(models, scenarios, out, device="cpu", save_traces=False):
             reflex_source = torch.load(model["reflex_checkpoint"], weights_only=False, map_location="cpu")
             if architecture["params"]["hidden"] != reflex_source["params"]["hidden"]:
                 raise ValueError("Independent branches must use the same configured hidden dimensions")
-            for key in ("slow_scale", "foot_scale", "phase_limit", "filter_tau", "slow_interval", "reflex_interval"):
+            for key in ("slow_scale", "foot_scale", "phase_limit", "filter_tau", "slow_interval", "reflex_interval", "slow_geometry"):
                 if architecture["settings"][key] != reflex_source["settings"][key]:
                     raise ValueError(f"Independent branch action contracts differ: {key}")
         base_path = model.get("base_checkpoint", models.get("base_checkpoint"))
@@ -54,11 +54,21 @@ def evaluate(models, scenarios, out, device="cpu", save_traces=False):
             options = asdict(CoopSettings())
             if architecture:
                 policy_fields = (
+                    "residual_mode",
+                    "compact_spatial_actions",
+                    "joint_scale",
+                    "intervention_weight",
                     "slow_interval",
                     "reflex_interval",
                     "phase_enabled",
                     "spatial_enabled",
                     "slow_scale",
+                    "fixed_geometry",
+                    "slow_geometry",
+                    "geometry_scale",
+                    "height_limits",
+                    "clearance_limits",
+                    "geometry_tau",
                     "foot_scale",
                     "phase_limit",
                     "filter_tau",
@@ -70,7 +80,7 @@ def evaluate(models, scenarios, out, device="cpu", save_traces=False):
                 options.update({k: architecture["settings"][k] for k in policy_fields if k in architecture["settings"]})
             options.update(scenarios.get("settings", {}))
             fields = set(asdict(CoopSettings()))
-            unknown = set(case) - fields - {"id", "seed", "gait", "speed", "episode_seconds", "physics_dt"}
+            unknown = set(case) - fields - {"id", "condition", "seed", "gait", "speed", "episode_seconds", "physics_dt"}
             if unknown:
                 raise ValueError(f"Unknown scenario fields: {unknown}")
             options.update({k: v for k, v in case.items() if k in fields})
@@ -105,8 +115,11 @@ def evaluate(models, scenarios, out, device="cpu", save_traces=False):
                             method=model["name"],
                             training_seed=model.get("training_seed", 0),
                             scenario=case["id"],
+                            condition=case.get("condition", case["id"]),
                             scenario_seed=case["seed"],
                             terrain=options["terrain"],
+                            terrain_height=options["terrain_height"],
+                            course_half_width=options["course_half_width"],
                             split=scenarios["split"],
                             **info["episodes"][0],
                         )
@@ -128,7 +141,7 @@ def evaluate(models, scenarios, out, device="cpu", save_traces=False):
                                 "velocity3",
                                 "command3",
                                 "gate4",
-                                "slow8",
+                                f"slow{runner.env.slow_action_dim}",
                                 "foot12",
                                 "phase4",
                                 "contact4",
@@ -138,6 +151,8 @@ def evaluate(models, scenarios, out, device="cpu", save_traces=False):
                                 "late4",
                                 "phase_rate4",
                                 "positive_energy1",
+                                "joint_filtered12",
+                                "executed_joint_offset12",
                             ]
                         ),
                     )

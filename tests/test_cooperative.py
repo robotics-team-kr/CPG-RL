@@ -20,6 +20,7 @@ from legged_gym.envs.mini_cheetah.config import MiniCheetahAllGaitsCfg, MiniChee
 from legged_gym.envs.mini_cheetah.coop_allgaits import MiniCheetahCoopAllGaits
 from legged_gym.envs.mini_cheetah.coop_config import CoopSettings
 from legged_gym.scripts.analyze_coop import paired_bootstrap
+from legged_gym.scripts.train_coop import make_runner, stage_settings
 from legged_gym.utils.agent_factory import policy_contract, runner_config
 from legged_gym.utils.coop_events import ContactEvents
 from legged_gym.utils.coop_io import load_base, module_hash
@@ -190,6 +191,124 @@ class CooperativeTests(unittest.TestCase):
                 self.assertLess(env.sim.model.geom_pos[env.sim.model.geom("floor").id, 2], 0)
             finally:
                 env.close()
+
+    def test_fixed_course_speed_overrides_turning_sampler(self):
+        runner = make_runner(
+            self.base_path, CoopSettings(fixed_start=True), PPOSettings(), "base",
+            num_envs=2, device="cpu", speed=0.5,
+        )
+        try:
+            self.assertFalse(runner.env.cfg.commands.turning_mixture)
+            for _ in range(3):
+                runner.env._resample_commands(np.arange(2))
+                np.testing.assert_array_equal(runner.env.commands, [[.5, 0, 0], [.5, 0, 0]])
+        finally:
+            runner.env.close()
+
+    def test_joint_zero_identity_order_filter_and_pause(self):
+        joint = MiniCheetahCoopAllGaits(config(), stage_settings(CoopSettings(intervention_weight=0), "joint_residual"))
+        base = MiniCheetahCoopAllGaits(config(), stage_settings(CoopSettings(intervention_weight=0), "base"))
+        try:
+            for _ in range(8):
+                joint.set_reflex(np.zeros((2, 12)), [0, 1])
+                joint.step_coop(np.zeros((2, 8)))
+                base.step_coop(np.zeros((2, 8)))
+                np.testing.assert_array_equal(joint.sim.qpos, base.sim.qpos)
+            raw = np.zeros((1, 12))
+            raw[0, 4] = 1  # FL hip, not a transposed leg/joint index
+            joint.set_reflex(raw, [0])
+            expected = np.zeros((2, 12))
+            expected[0, 4] = np.tanh(1) * joint.settings.joint_scale[1]
+            np.testing.assert_array_equal(joint.joint_target, expected)
+            before = joint.sim.qpos[1].copy()
+            joint.step_coop(np.zeros((2, 8)), [True, False])
+            np.testing.assert_allclose(joint.joint_filtered, expected * (1 - np.exp(-.01 / .02)), atol=1e-12)
+            np.testing.assert_array_equal(joint.sim.qpos[1], before)
+            self.assertEqual(np.count_nonzero(joint.joint_filtered), 1)
+            self.assertGreater(joint.joint_offset_squared[0], 0)
+            joint.reset_idx([0])
+            self.assertFalse(joint.joint_filtered.any())
+        finally:
+            joint.close()
+            base.close()
+
+    def test_matched_residual_shapes_training_and_resume(self):
+        for stage, actions in (("joint_residual", 12), ("spatial_reflex", 16)):
+            settings = stage_settings(CoopSettings(
+                intervention_weight=0, terrain="irregular", randomize_terrain=True,
+                terrain_height_range=(.01, .025), level_tile_fraction=.2, fixed_start=True,
+            ), stage)
+            a = self.runner(stage, settings)
+            b = None
+            try:
+                self.assertEqual(a.agents["reflex"].log_std.numel(), actions)
+                self.assertEqual(a.env.observations_coop()["reflex"].shape[1], 121)
+                before = module_hash(a.base)
+                buffers, _, _ = a.collect()
+                stats = a.update(buffers)
+                self.assertGreater(stats["reflex_grad_norm"], 0)
+                self.assertEqual(before, module_hash(a.base))
+                path = Path(self.directory.name) / (stage + ".pt")
+                a.save(path)
+                buffers, _, _ = a.collect()
+                expected = a.update(buffers)
+                b = self.runner(stage, settings)
+                b.load(path)
+                buffers, _, _ = b.collect()
+                self.assertEqual(expected, b.update(buffers))
+                np.testing.assert_array_equal(a.env.sim.qpos, b.env.sim.qpos)
+                np.testing.assert_array_equal(a.env.episode_terrain_height, b.env.episode_terrain_height)
+            finally:
+                a.env.close()
+                if b:
+                    b.env.close()
+
+    def test_terrain_mixture_and_serialized_rng(self):
+        env = MiniCheetahCoopAllGaits(config(64), CoopSettings(
+            fixed_start=True, terrain="irregular", randomize_terrain=True,
+            terrain_height_range=(.01, .025), level_tile_fraction=.2,
+        ))
+        try:
+            amplitudes = env.episode_terrain_height.copy()
+            self.assertTrue(np.any(amplitudes == 0))
+            self.assertTrue(np.any(amplitudes >= .01))
+            self.assertTrue(np.all(amplitudes <= .025))
+            tops = (env.sim.batch.expand("geom_pos") + env.sim.batch.expand("geom_size"))[:, env._course_ids, 2]
+            np.testing.assert_allclose(tops[amplitudes == 0], 0, atol=1e-15)
+            self.assertTrue(np.all(np.abs(tops) <= amplitudes[:, None] + 1e-15))
+            state = env.state_dict()
+            env.reset_idx(np.arange(64))
+            expected = env.episode_terrain_height.copy()
+            env.load_state_dict(state)
+            env.reset_idx(np.arange(64))
+            np.testing.assert_array_equal(expected, env.episode_terrain_height)
+        finally:
+            env.close()
+
+    def test_wide_course_geometry_and_exit_are_separate_from_fall(self):
+        settings = CoopSettings(
+            fixed_start=True, terrain="irregular", terrain_height=0,
+            course_half_width=5, course_edge_margin=.5, terminate_on_course_exit=True,
+        )
+        env = MiniCheetahCoopAllGaits(config(1), settings)
+        try:
+            ids = [i for i in range(env.sim.model.ngeom) if env.sim.model.geom(i).name.startswith("course_")]
+            np.testing.assert_array_equal(env.sim.model.geom_size[ids, 1], 5)
+            env.sim.qpos[0, 1] = 4.6
+            env.sim.qvel[0] = 0
+            _, _, done, info = env.step_coop(np.zeros((1, 8)))
+            self.assertTrue(done[0])
+            row = info["episodes"][0]
+            self.assertEqual(row["termination_reason"], "course_exit")
+            self.assertFalse(row["failure"])
+            self.assertFalse(row["completed"])
+            self.assertFalse(row["timeout"])
+            self.assertTrue(row["course_exited"])
+            self.assertGreater(row["max_lateral_deviation_m"], 4.5)
+            self.assertAlmostEqual(row["first_course_exit_time"], env.dt)
+            self.assertEqual(env.max_lateral_deviation[0], 0)
+        finally:
+            env.close()
 
     def test_async_macros_gradients_and_frozen_base(self):
         runner = self.runner()

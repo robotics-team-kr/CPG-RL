@@ -20,6 +20,17 @@ from legged_gym.utils.helpers import class_to_dict, set_seed
 from legged_gym.utils.task_registry import policy_contract
 
 
+def turning_evaluation_commands():
+    """Common forward/turn scenarios, plus separately reset reversal trials."""
+    commands = {}
+    for speed_name, speed in (("slow", 0.2), ("medium", 0.5), ("fast", 0.8)):
+        for turn_name, yaw in (("straight", 0.0), ("left", 0.3), ("right", -0.3)):
+            commands[f"{speed_name}_{turn_name}"] = ([0.2, 0.0, 0.0], [speed, 0.0, yaw])
+    commands["left_to_right"] = ([0.5, 0.0, 0.3], [0.5, 0.0, -0.3])
+    commands["right_to_left"] = ([0.5, 0.0, -0.3], [0.5, 0.0, 0.3])
+    return commands
+
+
 def pose_yaw(pose):
     w, x, y, z = pose[:, 3:7].T
     return np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
@@ -56,7 +67,11 @@ def summarize_evaluation(trials):
         if all(key in row for row in trials):
             summary[f"mean_{key}"] = float(np.mean([row[key] for row in trials]))
     if all("max_lateral_deviation_m" in row for row in trials):
-        summary["corridor_exit_fraction"] = sum(row["max_lateral_deviation_m"] >= 1.4 for row in trials) / len(trials)
+        summary["corridor_exit_fraction"] = (
+            sum(row["max_lateral_deviation_m"] >= 1.4 for row in trials) / len(trials)
+            if all(row.get("straight_command", True) for row in trials)
+            else None
+        )
     return summary
 
 
@@ -152,6 +167,8 @@ def evaluate(env, policy, args, cfg):
                     "scenario": name,
                     "seed": int(seed),
                     "env": index,
+                    "straight_command": bool(np.all(np.asarray([warmup_command, command])[:, 1:] == 0)),
+                    "target_command": list(command),
                     "tracked_steps": int(counts[index]),
                     "failed": bool(not active[index]),
                     "failure_stage": failure_stage[index],
@@ -211,6 +228,13 @@ def evaluate(env, policy, args, cfg):
     }
     if hasattr(env.cfg, "gait"):
         protocol["gait"] = class_to_dict(env.cfg.gait)
+    if any(not np.all(np.asarray(pair)[:, 1:] == 0) for pair in cfg.commands.values()):
+        protocol["version"] = 3
+        protocol["trajectory_frame"] = (
+            "Initial root XY and heading through first failure/end; commanded turns included. "
+            "Geometric lateral/heading displacement is not turn-path tracking error."
+        )
+        protocol["corridor_scope"] = "Only scenarios with zero lateral/yaw commands in both warmup and tracking"
     protocol_digest = hashlib.sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()
     report = {
         "task": args.task,
@@ -255,6 +279,8 @@ def play(args):
     args.play = True
     # Evaluate every checkpoint with the current task's common protocol.
     evaluation_cfg = task_registry.get_cfgs(args.task)[1].evaluation
+    if getattr(args, "eval_suite", "straight") == "turning":
+        evaluation_cfg.commands = turning_evaluation_commands()
     env_cfg, train_cfg = task_registry.get_cfgs(args.task, args)
     evaluating = getattr(args, "evaluate", False)
     env_cfg.env.num_envs = args.num_envs or (evaluation_cfg.num_envs if evaluating else 1)
@@ -265,6 +291,9 @@ def play(args):
     env_cfg.domain_rand.randomize_encoder_bias = False
     env_cfg.domain_rand.randomize_com = False
     env_cfg.commands.ranges = env_cfg.commands.limit_ranges
+    if (evaluating or args.velocity is not None) and hasattr(env_cfg.commands, "turning_mixture"):
+        # Explicit evaluation/playback commands must bypass the training mixture.
+        env_cfg.commands.turning_mixture = False
     if evaluating:
         env_cfg.commands.heading_command = False
         env_cfg.commands.standing_fraction = 0.0

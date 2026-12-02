@@ -44,6 +44,7 @@ class Agent(nn.Module):
         self.return_norm = RunningNorm(1)
         self.actor, self.critic = mlp(obs_dim, actions, hidden), mlp(critic_dim, 1, hidden)
         self.log_std = nn.Parameter(torch.full((actions,), -1.0))
+        self.mean_scale = 1.0
         nn.init.zeros_(self.actor[-1].weight)
         nn.init.zeros_(self.actor[-1].bias)
         if reflex:
@@ -51,7 +52,7 @@ class Agent(nn.Module):
                 self.actor[-1].bias[:4] = -0.5
 
     def distribution(self, obs):
-        return Normal(self.actor(self.obs_norm(obs)), self.log_std.clamp(-5, 1).exp())
+        return Normal(self.actor(self.obs_norm(obs)) * self.mean_scale, self.log_std.clamp(-5, 1).exp())
 
     def value(self, state):
         normalized = self.critic(self.critic_norm(state)).squeeze(-1)

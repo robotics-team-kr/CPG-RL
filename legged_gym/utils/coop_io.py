@@ -12,7 +12,7 @@ from rsl_rl.models import MLPModel
 from legged_gym.envs.mini_cheetah.allgaits import MiniCheetahAllGaits
 from legged_gym.envs.mini_cheetah.config import MiniCheetahAllGaitsCfg, MiniCheetahAllGaitsPPO
 from legged_gym.utils.agent_factory import policy_contract, runner_config
-from legged_gym.utils.helpers import update_class_from_dict
+from legged_gym.utils.helpers import restore_run_config
 
 
 def file_hash(path):
@@ -58,8 +58,7 @@ def load_base(path, num_envs=1, device="cpu"):
             "A mini_cheetah_allgaits checkpoint and its run_config.json are required; CPG 84D is incompatible"
         )
     cfg, train_cfg = MiniCheetahAllGaitsCfg(), MiniCheetahAllGaitsPPO()
-    update_class_from_dict(cfg, snapshot["env"])
-    update_class_from_dict(train_cfg, snapshot["train"])
+    restore_run_config(cfg, train_cfg, snapshot)
     cfg.env.num_envs = num_envs
     data = torch.load(path, map_location="cpu", weights_only=False)
     env = MiniCheetahAllGaits(deepcopy(cfg))

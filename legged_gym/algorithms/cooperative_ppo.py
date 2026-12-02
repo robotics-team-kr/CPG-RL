@@ -30,6 +30,8 @@ class PPOSettings:
     target_kl: float = 0.01
     max_grad_norm: float = 1.0
     value_normalization: bool = True
+    joint_initial_std: float = 0.032  # calibrated against initial gated-foot exploration, not terrain outcomes
+    critic_warmup_iterations: int = 0  # first N updates fit critics only; actors stay at their initial policy
 
 
 class CooperativePPO:
@@ -41,17 +43,35 @@ class CooperativePPO:
         p = self.params
         if min(p.rollout_steps, p.epochs, p.minibatches) < 1 or not 0 < p.gamma <= 1:
             raise ValueError("Invalid rollout/PPO settings")
+        if p.critic_warmup_iterations < 0:
+            raise ValueError("critic_warmup_iterations must be nonnegative")
+        if stage == "monolithic" and env.slow_action_dim != 8:
+            raise ValueError("The monolithic shared actor supports the 8-D slow action only")
+        if not np.isfinite(p.joint_initial_std) or not np.exp(-5) <= p.joint_initial_std <= np.e:
+            raise ValueError("joint_initial_std lies outside the actor's log_std bounds")
         obs = env.observations_coop()
         critic_dim = obs["critic"].shape[1]
         self.shared = SharedActor().to(self.device) if stage == "monolithic" else None
         self.agents = {
-            role: Agent(223 if self.shared is not None else dim, critic_dim, actions, p.hidden, role == "reflex").to(
+            role: Agent(
+                223 if self.shared is not None else dim, critic_dim, actions, p.hidden,
+                role == "reflex" and env.settings.residual_mode != "joint",
+            ).to(
                 self.device
             )
-            for role, dim, actions in (("slow", 102, 8), ("reflex", 121, 20))
+            for role, dim, actions in (
+                ("slow", obs["slow"].shape[1], env.slow_action_dim),
+                ("reflex", obs["reflex"].shape[1], env.reflex_action_dim),
+            )
         }
         self.train_roles = {"slow", "reflex"}
-        if stage == "reflex_only":
+        if env.settings.residual_mode == "joint":
+            with torch.no_grad():
+                self.agents["reflex"].log_std.fill_(np.log(p.joint_initial_std))
+            # Match the mean-head learning scale to its calibrated exploration std.
+            # Otherwise a shared Adam learning rate produces disproportionate joint-policy KL jumps.
+            self.agents["reflex"].mean_scale = p.joint_initial_std / np.exp(-1)
+        if stage in ("reflex_only", "joint_residual", "spatial_reflex", "sequential_slow_first"):
             self.train_roles = {"reflex"}
         elif stage in ("slow_only", "sequential"):
             self.train_roles = {"slow"}
@@ -70,6 +90,8 @@ class CooperativePPO:
         }
         self.shared_optimizer = torch.optim.Adam(self.shared.parameters(), lr=p.lr_reflex) if self.shared else None
         self.iteration, self.total_steps = 0, 0
+        # EIPO-style dual state; the reference is the base-only task reward rate (measure_task_reference).
+        self.task_reference = None
         self.base_hash = module_hash(base)
         self.last_durations = {}
 
@@ -105,6 +127,7 @@ class CooperativePPO:
         if self.shared:
             self.shared.norm.update(self.actor_obs(obs, "slow").to(self.device))
         episodes, ticks, actual_steps = [], 0, 0
+        task_sum = energy_sum = 0.0
         while True:
             draining = ticks >= p.rollout_steps
             active = (
@@ -171,6 +194,8 @@ class CooperativePPO:
                         buffers[role].add(i, row)
                         pending[role][i] = None
             episodes.extend(info["episodes"])
+            task_sum += float(info["task_reward"][active].sum())
+            energy_sum += float(info["energy_cost"][active].sum())
             actual_steps += int(active.sum())
             ticks += 1
             obs = next_obs
@@ -181,7 +206,37 @@ class CooperativePPO:
             role: [row["duration"] for trajectory in buf.trajectories for row in trajectory]
             for role, buf in buffers.items()
         }
+        self.last_rates = dict(task_rate=task_sum / actual_steps, energy_rate=energy_sum / actual_steps)
         return buffers, episodes, actual_steps
+
+    @torch.no_grad()
+    def measure_task_reference(self, steps):
+        """Task reward rate of the frozen base alone (all residuals zero), then reset every environment."""
+        env, n = self.env, self.env.num_envs
+        total = count = 0.0
+        for _ in range(steps):
+            env.set_slow(np.zeros((n, env.slow_action_dim)), np.arange(n))
+            env.set_reflex(np.zeros((n, env.reflex_action_dim)), np.arange(n))  # zero foot/phase offsets
+            obs = env.observations_coop()
+            _, _, _, info = env.step_coop(self.base(obs["base"].to(self.device)).cpu())
+            total += float(info["task_reward"].sum())
+            count += n
+        env.reset_idx(np.arange(n))
+        env.compute_observations()
+        self.task_reference = total / count
+        return self.task_reference
+
+    def update_lagrange(self):
+        """Dual ascent on lambda: raise it while the task rate is below margin * reference."""
+        s = self.env.settings
+        if s.objective != "energy_constrained":
+            return {}
+        if self.task_reference is None:
+            raise RuntimeError("energy_constrained training needs measure_task_reference() first")
+        target = s.task_margin * self.task_reference
+        violation = (target - self.last_rates["task_rate"]) / max(abs(target), 1e-8)
+        self.env.lagrange = float(np.clip(self.env.lagrange + s.lagrange_lr * violation, 0, s.lagrange_max))
+        return dict(lagrange=self.env.lagrange, task_target=target, constraint_violation=violation)
 
     def update(self, buffers):
         p, stats = self.params, {}
@@ -219,7 +274,8 @@ class CooperativePPO:
                     ).mean()
                     value_error = agent.value(data["critic"][batch]) - data["return"][batch]
                     value_loss = (value_error / agent.return_norm.var[0].sqrt()).square().mean()
-                    loss = surrogate + 0.5 * value_loss - p.entropy * entropy.mean()
+                    actor_weight = float(self.iteration >= p.critic_warmup_iterations)
+                    loss = actor_weight * (surrogate - p.entropy * entropy.mean()) + 0.5 * value_loss
                     optimizer.zero_grad()
                     if self.shared_optimizer:
                         self.shared_optimizer.zero_grad()
@@ -275,6 +331,7 @@ class CooperativePPO:
                 environment_config=class_to_dict(self.env.cfg),
                 iteration=self.iteration,
                 total_steps=self.total_steps,
+                dual=dict(lagrange=self.env.lagrange, task_reference=self.task_reference),
                 agents={k: v.state_dict() for k, v in self.agents.items()},
                 optimizers={k: v.state_dict() for k, v in self.optimizers.items()},
                 shared=self.shared.state_dict() if self.shared else None,
@@ -293,6 +350,9 @@ class CooperativePPO:
         state = torch.load(path, map_location="cpu", weights_only=False)
         if state["audit"]["checkpoint_sha256"] != self.audit["checkpoint_sha256"]:
             raise ValueError("Residual checkpoint uses a different frozen base")
+        for key, default in (("residual_mode", "spatial"), ("compact_spatial_actions", False)):
+            if state["settings"].get(key, default) != getattr(self.env.settings, key):
+                raise ValueError(f"Residual action contract mismatch: {key}")
         if resume and (
             state.get("learner_device") != str(self.device)
             or state["audit"].get("source_sha256") != self.audit.get("source_sha256")
@@ -322,6 +382,9 @@ class CooperativePPO:
         if resume:
             self.env.load_state_dict(state["environment"])
             self.iteration, self.total_steps = state["iteration"], state["total_steps"]
+            dual = state.get("dual") or {}
+            self.env.lagrange = dual.get("lagrange", self.env.lagrange)
+            self.task_reference = dual.get("task_reference")
             torch.set_rng_state(state["torch_rng"])
             np.random.set_state(state["numpy_rng"])
             random.setstate(state["python_rng"])

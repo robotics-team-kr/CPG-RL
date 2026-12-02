@@ -44,6 +44,12 @@ class AllGaitsCPG(CPG):
         self.phase_bias = np.zeros((num_envs, 4, 4))
         self.foot_offset = np.full((num_envs, 1), cfg.foot_offset)
         self.penetration = np.full((num_envs, 1), cfg.penetration)
+        # Optional policy control of stance height and swing clearance (two extra actions, all legs).
+        self.geometry_actions = getattr(cfg, "geometry_actions", False)
+        self.observe_geometry = getattr(cfg, "observe_geometry", False) or self.geometry_actions
+        self.height_target, self.clearance_target = self.height.copy(), self.clearance.copy()
+        if self.geometry_actions and not (cfg.randomize_geometry and getattr(cfg, "geometry_tau", 0) > 0):
+            raise ValueError("Geometry actions need randomized initial geometry and a positive filter time constant")
         self.set_gaits(np.arange(num_envs), self.gait_ids)
 
     def set_gaits(self, ids, gait_ids):
@@ -61,14 +67,31 @@ class AllGaitsCPG(CPG):
         if self.cfg.randomize_geometry:
             self.foot_offset[ids] = rng.uniform(*self.cfg.foot_offset_range, (len(ids), 1))
             self.penetration[ids] = rng.uniform(*self.cfg.penetration_range, (len(ids), 1))
+        if self.geometry_actions:  # targets start at the sampled geometry until the first action
+            self.height_target[ids], self.clearance_target[ids] = self.height[ids], self.clearance[ids]
 
     def set_actions(self, actions):
         actions = np.asarray(actions)
-        if actions.shape != (len(self.r), 8) or not np.isfinite(actions).all():
-            raise ValueError("AllGaits requires finite actions with shape (num_envs, 8)")
+        width = 10 if self.geometry_actions else 8
+        if actions.shape != (len(self.r), width) or not np.isfinite(actions).all():
+            raise ValueError(f"AllGaits requires finite actions with shape (num_envs, {width})")
+        if self.geometry_actions:
+            a = np.clip(actions[:, 8:], -1, 1)
+            for dest, column, bounds in ((self.height_target, 0, self.cfg.height_range),
+                                         (self.clearance_target, 1, self.cfg.clearance_range)):
+                dest[:, 0] = bounds[0] + (a[:, column] + 1) * 0.5 * (bounds[1] - bounds[0])
+            actions = actions[:, :8]
         # Reuse the amplitude/frequency scaling; AllGaits has no direction action.
         super().set_actions(np.concatenate((actions, np.zeros((len(self.r), 4))), axis=1))
         self.psi.fill(0)
+
+    def step(self, phase_rate=None):
+        if self.geometry_actions:
+            # First-order filter per physics tick: the IK target never jumps when the policy changes geometry.
+            alpha = min(1.0, self.dt / self.cfg.geometry_tau)
+            self.height += alpha * (self.height_target - self.height)
+            self.clearance += alpha * (self.clearance_target - self.clearance)
+        return super().step(phase_rate)
 
     def feet(self):
         feet = super().feet()
@@ -85,6 +108,12 @@ class AllGaitsCPG(CPG):
                 np.sin(self.theta),
                 np.cos(self.theta),
                 self.theta_dot / (2 * np.pi * self.cfg.frequency_range[1]),
+                *((self._normalized(self.height, self.cfg.height_range),
+                   self._normalized(self.clearance, self.cfg.clearance_range)) if self.observe_geometry else ()),
             ),
             axis=1,
         )
+
+    @staticmethod
+    def _normalized(value, bounds):
+        return 2 * (value - bounds[0]) / (bounds[1] - bounds[0]) - 1

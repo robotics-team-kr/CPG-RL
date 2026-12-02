@@ -1,0 +1,26 @@
+{
+  "models": {
+    "kf_base": "logs/allgaits/2026-11-11_14-25-46_349826_turning_s40/model_200.pt",
+    "kb_base": "logs/allgaits_kb/*_kb_base_s40/model_200.pt",
+    "kb_geometry": "logs/allgaits_kb/*_kb_geometry_s40/model_200.pt",
+    "kb_geometry_action": "logs/allgaits_kb/*_kb_geometry_action_s40/model_200.pt"
+  },
+  "contrasts": {
+    "knee_direction": ["kf_base", "kb_base"],
+    "geometry_range": ["kb_base", "kb_geometry"],
+    "geometry_action": ["kb_geometry", "kb_geometry_action"]
+  },
+  "terrain_seeds": [3000, 3100, 3200, 4000, 4100, 4200, 5000, 5100, 5200, 5300, 5400, 5500],
+  "flat_seeds": [2000, 2001],
+  "terrain_height": 0.025,
+  "num_envs": 24,
+  "seconds": 14,
+  "warmup": 2,
+  "speed": 0.5,
+  "gait": "trot",
+  "course_half_width": 3.0,
+  "contact_threshold_n": 1.0,
+  "bootstrap": 2000,
+  "bootstrap_seed": 0,
+  "decision": {"alpha": 0.05, "flat_tracking_max": 0.1}
+}

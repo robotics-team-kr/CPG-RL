@@ -18,6 +18,7 @@ def main():
     parser.add_argument("--seeds", nargs="+", type=int, default=[100, 101, 102])
     parser.add_argument("--num-envs", type=int, default=8)
     parser.add_argument("--steps", type=int, default=1000)
+    parser.add_argument("--suite", choices=["straight", "turning"], default="straight")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     paths = [Path(p).resolve() for p in args.checkpoints]
@@ -35,15 +36,15 @@ def main():
         snapshot = json.loads((path.parent / "run_config.json").read_text())
         if snapshot["task"] != "mini_cheetah_allgaits":
             parser.error(f"Not an AllGaits checkpoint: {path}")
-        label = f"{index:02d}_{path.parent.parent.name}_{path.stem}"
-        profile = snapshot["train"].get("baseline_profile", "legacy")
+        label = f"{index:02d}_{path.parent.name}_{path.stem}"
+        run_name = snapshot["train"]["runner"].get("run_name") or path.parent.name
         provenance.append(
             dict(
                 label=label,
                 checkpoint=str(path),
                 checkpoint_sha256=file_hash(path),
                 config_sha256=file_hash(path.parent / "run_config.json"),
-                profile=profile,
+                run_name=run_name,
             )
         )
         for gait in args.gaits:
@@ -57,6 +58,8 @@ def main():
                 "--gait",
                 gait,
                 "--evaluate",
+                "--eval_suite",
+                args.suite,
                 "--headless",
                 "--rl_device",
                 "cpu",
@@ -74,7 +77,7 @@ def main():
             for row in report["summary"]:
                 if row["seed"] != "all":
                     continue
-                rows.append(dict(label=label, profile=profile, checkpoint=str(path), gait=gait, **row))
+                rows.append(dict(label=label, run_name=run_name, checkpoint=str(path), gait=gait, **row))
                 print(
                     f"{label} {gait} {row['scenario']}: failure={row['failure_rate']:.1%}, "
                     f"vx MAE={row['mae_x']}, yaw MAE={row['mae_yaw']}, "
@@ -93,6 +96,7 @@ def main():
                 seeds=args.seeds,
                 num_envs=args.num_envs,
                 tracking_steps=args.steps,
+                suite=args.suite,
                 source_sha256=source_hash(),
                 split="validation",
             ),

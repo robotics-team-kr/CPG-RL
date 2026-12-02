@@ -33,6 +33,8 @@ from legged_gym.utils.task_registry import task_registry
 from .mini_cheetah.allgaits import MiniCheetahAllGaits
 from .mini_cheetah.config import (
     MiniCheetahAllGaitsCfg,
+    MiniCheetahAllGaitsGeometryActionCfg,
+    MiniCheetahAllGaitsGeometryCfg,
     MiniCheetahAllGaitsPPO,
     MiniCheetahCfg,
     MiniCheetahJointCfg,
@@ -46,5 +48,11 @@ from .mini_cheetah.mini_cheetah import MiniCheetah
 task_registry.register("mini_cheetah_cpg", MiniCheetah, MiniCheetahCfg(), MiniCheetahPPO())
 task_registry.register("mini_cheetah_joint", MiniCheetah, MiniCheetahJointCfg(), MiniCheetahJointPPO())
 task_registry.register("mini_cheetah_allgaits", MiniCheetahAllGaits, MiniCheetahAllGaitsCfg(), MiniCheetahAllGaitsPPO())
+task_registry.register(
+    "mini_cheetah_allgaits_geometry", MiniCheetahAllGaits, MiniCheetahAllGaitsGeometryCfg(), MiniCheetahAllGaitsPPO()
+)
+task_registry.register(
+    "mini_cheetah_allgaits_geometry_action", MiniCheetahAllGaits, MiniCheetahAllGaitsGeometryActionCfg(), MiniCheetahAllGaitsPPO()
+)
 
 task_registry.register("mini_cheetah_coop_allgaits", MiniCheetahCoopAllGaits, MiniCheetahCoopCfg(), MiniCheetahAllGaitsPPO())

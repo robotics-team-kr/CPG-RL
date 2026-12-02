@@ -3,6 +3,7 @@
 import argparse
 import math
 import random
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
@@ -34,6 +35,17 @@ def update_class_from_dict(obj, values, *, strict=True):
             update_class_from_dict(target, value, strict=strict)
         else:
             setattr(obj, key, value)
+
+
+def restore_run_config(env_cfg, train_cfg, snapshot):
+    """Restore saved settings, including checkpoints from before turning support."""
+    env_values, train_values = deepcopy(snapshot["env"]), deepcopy(snapshot["train"])
+    # Historical experiment labels never select behavior during restoration.
+    train_values.pop("baseline_profile", None)
+    if snapshot["task"] == "mini_cheetah_allgaits":
+        env_values["commands"].setdefault("turning_mixture", False)
+    update_class_from_dict(env_cfg, env_values)
+    update_class_from_dict(train_cfg, train_values)
 
 
 def set_seed(seed):
@@ -99,7 +111,7 @@ def get_args(argv=None, *, playback=False):
     parser = argparse.ArgumentParser(description="Mini Cheetah: CPU MuJoCo physics + PPO")
     parser.add_argument(
         "--task",
-        choices=["mini_cheetah_cpg", "mini_cheetah_joint", "mini_cheetah_allgaits"],
+        choices=["mini_cheetah_cpg", "mini_cheetah_joint", "mini_cheetah_allgaits", "mini_cheetah_allgaits_geometry", "mini_cheetah_allgaits_geometry_action"],
         default="mini_cheetah_cpg",
     )
     parser.add_argument("--rl_device", "--rl-device", default="auto")
@@ -109,11 +121,6 @@ def get_args(argv=None, *, playback=False):
     parser.add_argument("--seed", type=int)
     parser.add_argument("--max_iterations", "--max-iterations", type=int)
     parser.add_argument("--learning_rate", type=float)
-    parser.add_argument(
-        "--allgaits_profile",
-        choices=["entropy0", "bounded", "bounded_yaw"],
-        help="Fresh AllGaits training only; checkpoint configuration is used for resume/playback",
-    )
     parser.add_argument("--observation", choices=["full", "medium"])
     parser.add_argument("--coupling", type=float, help="Coupling weight: CPG default 0, AllGaits default 10")
     parser.add_argument(
@@ -122,6 +129,10 @@ def get_args(argv=None, *, playback=False):
         "bound, pronk, canter, transverse_gallop, rotary_gallop",
     )
     parser.add_argument("--randomize_geometry", action="store_true", default=None)
+    parser.add_argument("--clearance_range", type=float, nargs=2, metavar=("LO", "HI"),
+                        help="Swing-foot clearance in m: sampled per episode when geometry is randomized "
+                             "(AllGaits default 0.03 0.07), otherwise the midpoint is used (default 0.05)")
+    parser.add_argument("--asset", help="Robot MJCF under resources/robots (default: mini_cheetah/mini_cheetah_knee_inward.xml)")
     parser.add_argument("--experiment_name")
     parser.add_argument("--run_name")
     parser.add_argument("--log_root", help="Training log directory (default: ./logs/<task>)")
@@ -148,13 +159,12 @@ def get_args(argv=None, *, playback=False):
         parser.add_argument("--evaluate", action="store_true")
         parser.add_argument("--eval_seeds", nargs="+", type=int)
         parser.add_argument("--eval_output")
+        parser.add_argument("--eval_suite", choices=["straight", "turning"], default="straight")
     args = parser.parse_args(argv)
-    if args.allgaits_profile and (
-        args.task != "mini_cheetah_allgaits" or playback or args.resume or args.checkpoint_path
-    ):
-        parser.error("--allgaits_profile requires fresh mini_cheetah_allgaits training")
-    if args.gait is not None and args.task != "mini_cheetah_allgaits":
+    if args.gait is not None and not args.task.startswith("mini_cheetah_allgaits"):
         parser.error("--gait requires --task mini_cheetah_allgaits")
+    if playback and args.eval_suite == "turning" and (not args.evaluate or not args.task.startswith("mini_cheetah_allgaits")):
+        parser.error("--eval_suite turning requires --evaluate --task mini_cheetah_allgaits")
     if not playback:
         if args.viewer_port is not None and not 1 <= args.viewer_port <= 65535:
             parser.error("viewer_port must be between 1 and 65535")
@@ -197,10 +207,6 @@ def get_args(argv=None, *, playback=False):
 
 
 def update_cfg_from_args(env_cfg, train_cfg, args):
-    if getattr(args, "allgaits_profile", None) and env_cfg is not None and train_cfg is not None:
-        from .allgaits_profiles import apply_allgaits_profile
-
-        apply_allgaits_profile(env_cfg, train_cfg, args.allgaits_profile)
     for cfg in (env_cfg, train_cfg):
         if cfg is not None and args.seed is not None:
             cfg.seed = args.seed
@@ -215,6 +221,13 @@ def update_cfg_from_args(env_cfg, train_cfg, args):
             env_cfg.cpg.coupling_strength = args.coupling
         if args.randomize_geometry is not None:
             env_cfg.cpg.randomize_geometry = args.randomize_geometry
+        if getattr(args, "asset", None) is not None:
+            env_cfg.asset.file = args.asset
+        if getattr(args, "clearance_range", None) is not None:
+            lo, hi = args.clearance_range
+            if not 0 < lo <= hi <= 0.15:
+                raise ValueError("--clearance_range needs 0 < LO <= HI <= 0.15 m")
+            env_cfg.cpg.clearance_range, env_cfg.cpg.clearance = [lo, hi], (lo + hi) / 2
         if getattr(args, "gait", None) is not None:
             if args.gait != "random" and args.gait not in env_cfg.cpg.gait_contact_times:
                 raise ValueError(

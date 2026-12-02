@@ -41,16 +41,26 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
         cfg.coop_settings = self.settings
         if self.settings.terrain != "flat":
             cfg.asset.contact_all_terrain = True
+        if self.settings.fixed_geometry:
+            cfg.cpg.randomize_geometry = False
         n = cfg.env.num_envs
+        self.slow_action_dim = 10 if self.settings.slow_geometry else 8
+        self.lagrange = float(self.settings.lagrange_init)  # set by the learner's dual update
         self.events = ContactEvents(n)
         self.sensor_rng = np.random.default_rng(cfg.seed + 8191)
         self.terrain_rng = np.random.default_rng(self.settings.terrain_seed)
-        self.slow_raw = np.zeros((n, 8))
-        self.slow = np.zeros((n, 8))
+        self.slow_raw = np.zeros((n, self.slow_action_dim))
+        self.slow = np.zeros((n, self.slow_action_dim))
         self.reflex_raw = np.zeros((n, 20))
         self.gate = np.zeros((n, 4))
         self.foot_target = np.zeros((n, 4, 3))
         self.foot_filtered = np.zeros((n, 4, 3))
+        self.joint_target = np.zeros((n, 12))
+        self.joint_filtered = np.zeros((n, 12))
+        self.previous_joint_offset = np.zeros((n, 12))
+        self.joint_offset_squared = np.zeros(n)
+        self.joint_offset_rate_squared = np.zeros(n)
+        self.episode_terrain_height = np.full(n, self.settings.terrain_height)
         self.phase_target = np.zeros((n, 4))
         self.phase_filtered = np.zeros((n, 4))
         self.summary = np.zeros((n, 17))  # events8, slip4(oracle-free zero), gates4, foot magnitude1
@@ -62,6 +72,8 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
         self.positive_energy = np.zeros(n)
         self.absolute_energy = np.zeros(n)
         self.path_length = np.zeros(n)
+        self.max_lateral_deviation = np.zeros(n)
+        self.first_course_exit_time = np.full(n, np.nan)
         self.intervention = np.zeros(n)
         self.tracking_squared = np.zeros((n, 3))
         self.settled_time = np.zeros(n)
@@ -78,6 +90,8 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
         )
         self.target_queue = np.zeros((self.settings.actuator_delay_steps + 1, n, 12))
         self._sensor_ready = False
+        self.push_force = np.tile(np.asarray(self.settings.push_force, dtype=float), (n, 1))
+        self.push_start = np.full(n, self.settings.push_start)
         super().__init__(cfg, **kwargs)
         self.xfrc = self.sim.batch.bind("xfrc_applied")
         dynamics_rng = np.random.default_rng(cfg.seed + 4093)
@@ -119,14 +133,48 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
         self._sense(self.active)
         self.compute_observations()
 
+    def _sample_push(self, ids):
+        force = np.asarray(self.settings.push_force, dtype=float)
+        norm = float(np.linalg.norm(force))
+        if self.settings.push_direction_random:
+            if self.settings.push_force_range:
+                magnitude = self.rng.uniform(*self.settings.push_force_range, len(ids))
+            else:
+                if norm == 0:
+                    raise ValueError("Push direction randomization requires a nonzero magnitude")
+                magnitude = np.full(len(ids), norm)
+            angle = self.rng.uniform(0, 2 * np.pi, len(ids))
+            direction = np.stack((np.cos(angle), np.sin(angle), np.zeros_like(angle)), axis=1)
+            self.push_force[ids] = magnitude[:, None] * direction
+        elif self.settings.push_force_range or self.settings.push_random_sign:
+            if norm == 0:
+                raise ValueError("Push randomization requires a nonzero push_force direction")
+            if self.settings.push_force_range:
+                magnitude = self.rng.uniform(*self.settings.push_force_range, len(ids))
+            else:
+                magnitude = np.full(len(ids), norm)
+            if self.settings.push_random_sign:
+                magnitude = magnitude * (self.rng.integers(0, 2, len(ids)) * 2 - 1)
+            self.push_force[ids] = force / norm * magnitude[:, None]
+        else:
+            self.push_force[ids] = force
+        if self.settings.push_start_range:
+            self.push_start[ids] = self.rng.uniform(*self.settings.push_start_range, len(ids))
+        else:
+            self.push_start[ids] = self.settings.push_start
+
     def _randomize_course(self, ids):
         if not self.settings.randomize_terrain or not len(ids) or not len(self._course_ids):
             return
         if self.settings.terrain != "irregular":
             raise ValueError("Per-episode layout randomization currently requires irregular terrain")
-        heights = self.terrain_rng.uniform(
-            -self.settings.terrain_height, self.settings.terrain_height, (len(ids), len(self._course_ids))
-        )
+        amplitude = np.full(len(ids), self.settings.terrain_height)
+        if self.settings.terrain_height_range:
+            amplitude = self.terrain_rng.uniform(*self.settings.terrain_height_range, len(ids))
+        if self.settings.level_tile_fraction:
+            amplitude[self.terrain_rng.random(len(ids)) < self.settings.level_tile_fraction] = 0
+        self.episode_terrain_height[ids] = amplitude
+        heights = self.terrain_rng.uniform(-1, 1, (len(ids), len(self._course_ids))) * amplitude[:, None]
         pos = self.sim.batch.expand("geom_pos")
         size = self.sim.batch.expand("geom_size")
         pos[np.ix_(ids, self._course_ids, [2])] = ((heights - 0.20) / 2)[..., None]
@@ -148,6 +196,11 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
     def reset_idx(self, ids):
         super().reset_idx(ids)
         ids = np.asarray(ids, dtype=int)
+        self._sample_push(ids)
+        # Keep the original geometry RNG draw and every other reset parameter unchanged.
+        # Applied on all terrains: this control parameter does not require terrain sensing.
+        if self.settings.cpg_clearance_floor:
+            self.cpg.clearance[ids] = np.maximum(self.cpg.clearance[ids], self.settings.cpg_clearance_floor)
         if self.settings.fixed_start:
             self.sim.qpos[ids, :2] = 0
             self.sim.qpos[ids, 3:7] = [1, 0, 0, 0]
@@ -158,6 +211,11 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
             "gate",
             "foot_target",
             "foot_filtered",
+            "joint_target",
+            "joint_filtered",
+            "previous_joint_offset",
+            "joint_offset_squared",
+            "joint_offset_rate_squared",
             "phase_target",
             "phase_filtered",
             "summary",
@@ -168,6 +226,7 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
             "positive_energy",
             "absolute_energy",
             "path_length",
+            "max_lateral_deviation",
             "intervention",
             "tracking_squared",
             "settled_time",
@@ -180,6 +239,7 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
         ):
             getattr(self, name)[ids] = 0
         self.recovery_time[ids] = np.nan
+        self.first_course_exit_time[ids] = np.nan
         self.start_xy[ids] = self.sim.qpos[ids, :2]
         self.contact_queue[:, ids] = False
         self.target_queue[:, ids] = self.sim.qpos[np.ix_(ids, self.sim.qpos_ids)]
@@ -193,12 +253,27 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
         if not self.settings.enabled or not self.settings.slow_enabled:
             return self.actions
         scales = np.array([self.settings.slow_scale[0]] * 4 + [self.settings.slow_scale[1]] * 4)
-        return np.clip(self.actions + scales * self.slow, -1, 1)
+        return np.clip(self.actions + scales * self.slow[:, :8], -1, 1)
+
+    def _filter_geometry(self):
+        """Move stance height / swing clearance toward the slow CPG's targets (no-op without slow_geometry)."""
+        if not (self.settings.enabled and self.settings.slow_geometry):
+            return
+        s = self.settings
+        height = np.clip(self.cfg.cpg.height + s.geometry_scale[0] * self.slow[:, 8:9], *s.height_limits)
+        clearance = np.clip(self.cfg.cpg.clearance + s.geometry_scale[1] * self.slow[:, 9:10], *s.clearance_limits)
+        alpha = min(1.0, self.cfg.sim.dt / s.geometry_tau)
+        self.cpg.height += alpha * (height - self.cpg.height)
+        self.cpg.clearance += alpha * (clearance - self.cpg.clearance)
 
     def _get_cpg_feet(self):
+        self._filter_geometry()  # inactive environments are restored by _physics afterwards
         if not self.settings.enabled or not self.settings.reflex_enabled:
             return self.cpg.step()
         alpha = -np.expm1(-self.cfg.sim.dt / self.settings.filter_tau)
+        if self.settings.residual_mode == "joint":
+            self.joint_filtered[self.active] += alpha * (self.joint_target - self.joint_filtered)[self.active]
+            return self.cpg.step()
         self.foot_filtered[self.active] += alpha * (self.foot_target - self.foot_filtered)[self.active]
         self.phase_filtered[self.active] += alpha * (self.phase_target - self.phase_filtered)[self.active]
         phase = self.phase_filtered if self.settings.phase_enabled else None
@@ -258,6 +333,17 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
             axis=1,
         )
         slow = np.concatenate((base, gait, summary, self.slow), axis=1)
+        extra = self.slow_action_dim - 8
+        assert reflex.shape[1] == 121 + extra and slow.shape[1] == 102 + extra
+        return {
+            "base": torch.tensor(base, dtype=torch.float32),
+            "slow": torch.tensor(slow, dtype=torch.float32),
+            "reflex": torch.tensor(reflex, dtype=torch.float32),
+            "critic": self.critic_observation(),
+        }
+
+    def critic_observation(self):
+        """Shared privileged state, independent of either controller's actor features."""
         # Clean base critic features and executed past actions, never a newly sampled own action.
         clean = self.obs_buf["critic"].numpy()
         privileged = np.concatenate(
@@ -268,22 +354,19 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
                 self.feet_vel.reshape(self.num_envs, -1),
                 self.slow,
                 np.tanh(self.reflex_raw),
-                self.foot_filtered.reshape(self.num_envs, -1),
+                (self.joint_filtered if self.settings.residual_mode == "joint"
+                 else self.foot_filtered.reshape(self.num_envs, -1)),
                 self.phase_filtered,
                 self.slow_countdown[:, None] / self.settings.slow_interval,
-                gait,
+                np.eye(9)[self.cpg.gait_ids],
             ),
             axis=1,
         )
-        assert reflex.shape[1] == 121 and slow.shape[1] == 102
-        return {
-            key: torch.tensor(value, dtype=torch.float32)
-            for key, value in (("base", base), ("slow", slow), ("reflex", reflex), ("critic", privileged))
-        }
+        return torch.tensor(privileged, dtype=torch.float32)
 
     def set_slow(self, raw, ids):
         ids = np.asarray(ids, dtype=int)
-        raw = numpy_action(raw, (len(ids), 8))
+        raw = numpy_action(raw, (len(ids), self.slow_action_dim))
         if not self.settings.slow_enabled:
             raw = np.zeros_like(raw)
         projected = np.tanh(raw) if self.settings.slow_enabled else np.zeros_like(raw)
@@ -293,11 +376,28 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
 
     def set_reflex(self, raw, ids):
         ids = np.asarray(ids, dtype=int)
-        raw = numpy_action(raw, (len(ids), 20))
+        raw = numpy_action(raw, (len(ids), self.reflex_action_dim))
+        if self.settings.residual_mode == "joint":
+            # Pad the common observation's previous-control slots; there are only 12 learned outputs.
+            padded = np.zeros((len(ids), 20))
+            padded[:, 8:] = raw if self.settings.reflex_enabled else 0
+            self.reflex_raw[ids] = padded
+            self.joint_target[ids] = np.tanh(padded[:, 8:]) * np.tile(self.settings.joint_scale, 4)
+            self.gate[ids] = 0
+            self.foot_target[ids] = 0
+            self.phase_target[ids] = 0
+            self.reflex_countdown[ids] = self.settings.reflex_interval
+            return
+        if self.settings.compact_spatial_actions:
+            padded = np.zeros((len(ids), 20))
+            padded[:, :4], padded[:, 8:] = raw[:, :4], raw[:, 4:]
+            raw = padded
         if not self.settings.reflex_enabled:
             raw = np.zeros_like(raw)
         r = np.tanh(raw)
         gate = 1 / (1 + np.exp(-(3 * r[:, :4] - 1.5)))
+        floor = self.settings.spatial_gate_floor
+        gate = floor + (1 - floor) * gate
         if not self.settings.reflex_enabled:
             gate[:] = 0
         foot = r[:, 8:].reshape(-1, 3, 4).transpose(0, 2, 1) * np.array(self.settings.foot_scale)
@@ -310,6 +410,10 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
         self.phase_target[ids] = gate * self.settings.phase_limit * r[:, 4:8] if self.settings.phase_enabled else 0
         self.reflex_countdown[ids] = self.settings.reflex_interval
 
+    @property
+    def reflex_action_dim(self):
+        return 12 if self.settings.residual_mode == "joint" else (16 if self.settings.compact_spatial_actions else 20)
+
     def _physics(self, ids):
         # CPG integration is vectorized; inactive environments must not advance during macro draining.
         inactive = ~self.active
@@ -319,9 +423,19 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
             if isinstance(v, np.ndarray) and v.ndim and v.shape[0] == self.num_envs
         }
         feet = self._get_cpg_feet()
-        q = inverse_kinematics(feet, self.cfg.cpg.link_lengths) - self.sim.encoder_bias
+        q = inverse_kinematics(feet, self.cfg.cpg.link_lengths, self.knee_sign) - self.sim.encoder_bias
+        nominal = inverse_kinematics(feet - self.foot_filtered, self.cfg.cpg.link_lengths, self.knee_sign) - self.sim.encoder_bias
+        if self.settings.reflex_enabled and self.settings.residual_mode == "joint":
+            q = q + self.joint_filtered
         limits = self.sim.model.jnt_range[self.sim.joint_ids]
         targets = np.clip(q, limits[:, 0], limits[:, 1])
+        offset = targets - np.clip(nominal, limits[:, 0], limits[:, 1])
+        self.joint_offset_squared[ids] += np.square(offset[ids]).mean(axis=1) * self.cfg.sim.dt
+        self.joint_offset_rate_squared[ids] += (
+            np.square((offset[ids] - self.previous_joint_offset[ids]) / self.cfg.sim.dt).mean(axis=1)
+            * self.cfg.sim.dt
+        )
+        self.previous_joint_offset[ids] = offset[ids]
         self.saturation[self.active] += np.mean(q != targets, axis=1)[self.active] * self.cfg.sim.dt
         l1, l2, l3 = self.cfg.cpg.link_lengths
         d = np.sqrt(np.maximum(np.sum(feet * feet, axis=-1) - l1 * l1, 0))
@@ -359,18 +473,31 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
             + 0.005 * self.slow_change
             + 0.003 * self.foot_change
         )
-        reward = self.dt * (
+        task = self.dt * (
             tracking
             - 2 * self.base_lin_vel[:, 2] ** 2
             - 0.05 * np.square(self.base_ang_vel[:, :2]).sum(axis=1)
             - 0.10 * slip.mean(axis=1)
-            - self.settings.intervention_weight * effort
         )
-        reward -= 0.003 * self.step_positive / (self.mass_per_env * 9.81 * 0.5)
+        # Positive mechanical work per step, normalised like a cost of transport at 0.5 m/s.
+        energy = self.step_positive / (self.mass_per_env * 9.81 * 0.5)
+        if self.settings.objective == "energy_constrained":
+            lam = self.lagrange
+            reward = (lam * task - energy) / (1 + lam) - self.dt * self.settings.intervention_weight * effort
+        else:
+            reward = task - self.dt * self.settings.intervention_weight * effort - 0.003 * energy
+        # Failure stays outside the Lagrangian: falling must never become a way to save energy.
         reward -= self.settings.failure_penalty * self.terminated_buf
         reward[~self.active] = 0
+        task[~self.active] = 0
+        energy[~self.active] = 0
+        self.task_reward, self.energy_cost = task, energy
         self.tracking_squared[self.active] += np.square(error)[self.active] * self.dt
         return reward
+
+    def course_active(self):
+        """Whether straight-course termination applies (scalar or per-environment mask)."""
+        return self.settings.fixed_start
 
     def step_coop(self, base_action, active=None):
         if not self.settings.enabled:
@@ -394,11 +521,11 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
         age = self.episode_length_buf.numpy() * self.dt
         pushing = (
             self.active
-            & (age >= self.settings.push_start)
-            & (age < self.settings.push_start + self.settings.push_duration)
+            & (age >= self.push_start)
+            & (age < self.push_start + self.settings.push_duration)
         )
         self.xfrc[:] = 0
-        self.xfrc[pushing, self.sim.root_id, :3] = self.settings.push_force
+        self.xfrc[pushing, self.sim.root_id, :3] = self.push_force[pushing]
         for _ in range(self.cfg.control.decimation):
             self._physics(ids)
         self.episode_length_buf[ids] += 1
@@ -408,20 +535,31 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
         self._foot_sensor_cache = self.sim.foot_contacts
         self.check_termination()
         progress = self.base_pos[:, 0] - self.start_xy[:, 0]
+        lateral = np.abs(self.base_pos[:, 1] - self.start_xy[:, 1])
+        self.max_lateral_deviation[ids] = np.maximum(self.max_lateral_deviation[ids], lateral[ids])
+        inside_course = lateral < self.settings.course_half_width - self.settings.course_edge_margin
+        crossed = self.active & self.course_active() & ~inside_course
+        first_crossing = crossed & np.isnan(self.first_course_exit_time)
+        self.first_course_exit_time[first_crossing] = self.episode_length_buf.numpy()[first_crossing] * self.dt
         complete = (
-            self.settings.fixed_start & (progress >= self.settings.course_length) & (np.abs(self.base_pos[:, 1]) < 1.4)
+            self.course_active() & (progress >= self.settings.course_length) & inside_course
         )
         failure = self.terminated_buf & self.active
+        course_exit = crossed & self.settings.terminate_on_course_exit & ~failure
         complete = complete & ~failure & self.active
-        timeout = self.time_out_buf & ~failure & ~complete & self.active
-        done = failure | complete | timeout
+        timeout = self.time_out_buf & ~failure & ~complete & ~course_exit & self.active
+        done = failure | complete | timeout | course_exit
         self.positive_energy[ids] += self.step_positive[ids]
         self.absolute_energy[ids] += self.step_absolute[ids]
         self.path_length[ids] += np.linalg.norm(self.base_pos[ids, :2] - previous_xy[ids], axis=1)
-        self.intervention[ids] += (
-            np.linalg.norm(self.foot_filtered / self.settings.foot_scale, axis=2).sum(axis=1)[ids] * self.dt
+        normalized_residual = (
+            self.joint_filtered.reshape(self.num_envs, 4, 3) / self.settings.joint_scale
+            if self.settings.residual_mode == "joint" else self.foot_filtered / self.settings.foot_scale
         )
+        # Coordinate-normalized diagnostic only; use joint_offset_rms_rad for cross-method comparison.
+        self.intervention[ids] += np.linalg.norm(normalized_residual, axis=2).sum(axis=1)[ids] * self.dt
         reward = self._team_reward()
+        reward -= self.settings.failure_penalty * course_exit
         alpha = -np.expm1(-self.dt / self.settings.summary_tau)
         summary = np.concatenate(
             (
@@ -457,14 +595,16 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
                 self.events.late,
                 self.phase_filtered,
                 self.positive_energy[:, None],
+                self.joint_filtered,
+                self.previous_joint_offset,
             ),
             axis=1,
         )
         error = np.abs(self.commands - np.column_stack((self.base_lin_vel[:, :2], self.base_ang_vel[:, 2])))
-        stable = (error <= [0.1, 0.1, 0.15]).all(axis=1) & (age >= self.settings.push_start)
+        stable = (error <= [0.1, 0.1, 0.15]).all(axis=1) & (age >= self.push_start)
         self.settled_time[ids] = np.where(stable[ids], self.settled_time[ids] + self.dt, 0)
         recovered = (self.settled_time >= 0.5) & np.isnan(self.recovery_time) & self.active
-        self.recovery_time[recovered] = age[recovered] + self.dt - self.settings.push_start - 0.5
+        self.recovery_time[recovered] = age[recovered] + self.dt - self.push_start[recovered] - 0.5
         episodes = []
         for i in np.flatnonzero(done):
             seconds = float(self.episode_length_buf[i]) * self.dt
@@ -474,6 +614,15 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
                     completed=bool(complete[i]),
                     failure=bool(failure[i]),
                     timeout=bool(timeout[i]),
+                    course_exit=bool(course_exit[i]),
+                    course_exited=bool(np.isfinite(self.first_course_exit_time[i])),
+                    first_course_exit_time=float(self.first_course_exit_time[i]),
+                    failure_after_course_exit=bool(failure[i] and self.first_course_exit_time[i] < seconds),
+                    termination_reason=(
+                        "physical_failure" if failure[i] else "course_exit" if course_exit[i]
+                        else "completed" if complete[i] else "timeout"
+                    ),
+                    max_lateral_deviation_m=float(self.max_lateral_deviation[i]),
                     duration=seconds,
                     progress=float(progress[i]),
                     energy_pos=float(self.positive_energy[i]),
@@ -482,7 +631,13 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
                     if complete[i] and progress[i] > 1
                     else float("nan"),
                     tracking_rmse=float(np.sqrt(self.tracking_squared[i].mean() / seconds)),
+                    tracking_rmse_x=float(np.sqrt(self.tracking_squared[i, 0] / seconds)),
+                    tracking_rmse_y=float(np.sqrt(self.tracking_squared[i, 1] / seconds)),
+                    tracking_rmse_yaw=float(np.sqrt(self.tracking_squared[i, 2] / seconds)),
                     intervention=float(self.intervention[i]),
+                    joint_offset_rms_rad=float(np.sqrt(self.joint_offset_squared[i] / seconds)),
+                    joint_offset_rate_rms_rad_s=float(np.sqrt(self.joint_offset_rate_squared[i] / seconds)),
+                    sampled_terrain_height=float(self.episode_terrain_height[i]),
                     recovery_time=float(self.recovery_time[i]),
                     saturation=float(self.saturation[i] / seconds),
                     ik_projection=float(self.reach_projection[i] / seconds),
@@ -520,6 +675,8 @@ class MiniCheetahCoopAllGaits(MiniCheetahAllGaits):
                 "terminal": terminal_obs,
                 "episodes": episodes,
                 "active": self.active.copy(),
+                "task_reward": self.task_reward.copy(),
+                "energy_cost": self.energy_cost.copy(),
                 "trace": trace,
                 "render_state": render_state,
             },

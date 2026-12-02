@@ -11,7 +11,7 @@ the old implementation's startup transient and timestep-dependent integration.
 import numpy as np
 
 
-def inverse_kinematics(feet, lengths=(0.062, 0.209, 0.18)):
+def inverse_kinematics(feet, lengths=(0.062, 0.209, 0.18), knee_sign=-1):
     """Torso-aligned XYZ at each abduction origin -> (abad, hip, knee).
 
     Input shape is (num_envs, 4, 3), ordered FR, FL, HR, HL. Targets refer to
@@ -24,8 +24,10 @@ def inverse_kinematics(feet, lengths=(0.062, 0.209, 0.18)):
         x = l2*sin(h) + l3*sin(h+k)
         y = s*l1*cos(a) + D*sin(a)
         z = s*l1*sin(a) - D*cos(a)
-    We select the downward-leg branch D >= 0 and negative knee angle.
-    Thus the hip solution uses atan2(+x, D), consistent with the -Y axes.
+    We select the downward-leg branch D >= 0. knee_sign=-1 (negative knee) puts the
+    knee AHEAD of the hip (mini_cheetah.xml); knee_sign=+1 is its sagittal mirror with
+    the knee BEHIND (mini_cheetah_knee_backward.xml). The hip formula covers both. knee_sign may
+    also be per leg, shape (4,), e.g. (+1, +1, -1, -1) for inward knees (mini_cheetah_knee_inward.xml).
 
     Radial projection and numerical clamps keep unreachable inputs finite;
     they are not a joint-limit-aware Cartesian projection. The environment
@@ -41,7 +43,10 @@ def inverse_kinematics(feet, lengths=(0.062, 0.209, 0.18)):
     scale = np.clip(distance, abs(l2 - l3) + 1e-6, l2 + l3 - 1e-6) / distance
     x, planar_z = x * scale, planar_z * scale
     cosine = np.clip((x * x + planar_z * planar_z - l2 * l2 - l3 * l3) / (2 * l2 * l3), -1, 1)
-    knee = -np.arccos(cosine)
+    knee_sign = np.asarray(knee_sign)
+    if knee_sign.shape not in ((), (4,)) or not np.isin(knee_sign, (-1, 1)).all():
+        raise ValueError("knee_sign must be -1/+1, scalar or one per leg")
+    knee = knee_sign * np.arccos(cosine)
     hip = np.arctan2(x, planar_z) - np.arctan2(l3 * np.sin(knee), l2 + l3 * np.cos(knee))
     return np.stack((roll, hip, knee), axis=-1).reshape(feet.shape[0], 12)
 

@@ -10,8 +10,9 @@ MuJoCo/PPO implementations of **CPG-RL** and **AllGaits**, adapted for the Mini 
 |---|---|---|
 | [CPG-RL (2022)](https://arxiv.org/abs/2211.00458) | `mini_cheetah_cpg` (default) | 12 actions: per-leg amplitude, frequency and direction rate; uncoupled oscillators by default. |
 | [AllGaits (2024)](https://arxiv.org/abs/2411.04787) | `mini_cheetah_allgaits` | 8 actions: per-leg amplitude and frequency; gait coupling matrices for nine gaits, resampled every 3 seconds during training. |
+| AllGaits variant | `mini_cheetah_allgaits_geometry_action` | Adds body height (0.22–0.32 m) and swing foot clearance (0.02–0.10 m) to the 8 actions. `mini_cheetah_allgaits_geometry` is the control that samples the same ranges per episode. |
 
-Both use **PPO → CPG → foot trajectories → IK → joint PD control**. These are unofficial adaptations: robot geometry, control gains, training ranges and phase encoding differ from the papers. The papers' reported performance and hardware experiments have not been reproduced here.
+All use **PPO → CPG → foot trajectories → IK → joint PD control**. These are unofficial adaptations: robot geometry, control gains, training ranges and phase encoding differ from the papers. The papers' reported performance and hardware experiments have not been reproduced here.
 
 ```bash
 python3.12 -m venv .venv
@@ -43,43 +44,52 @@ Checkpoints are saved under `logs/`. Resume and playback require the matching `-
 
 Licenses: [LICENSE](LICENSE), [licenses/](licenses/). Robot asset sources, inertia corrections and redistribution notes: [provenance.json](resources/robots/provenance.json).
 
-## Experimental CPG–Reflex cooperative runner
+## Robot geometry
 
-A separate `mini_cheetah_coop_allgaits` task combines a frozen 100 Hz AllGaits
-policy, a 20 Hz CPG residual, and a 100 Hz spatial/optional phase reflex. Legacy
-training and checkpoint contracts are preserved. This is a simulation research
-implementation, not a validated locomotion result or a sim-to-real claim.
+New runs use `mini_cheetah_knee_inward.xml`, with the knees pointing toward the body center (front knees behind the hips, hind knees ahead). It differs from the original `mini_cheetah.xml` (all knees forward) only in the sagittally mirrored hip/knee ranges of the front legs; `mini_cheetah_knee_backward.xml` has all knees backward. The IK branch follows the sign of each leg's knee range, so existing checkpoints restored from their `run_config.json` keep the asset and IK they were trained with. Pass e.g. `--asset mini_cheetah/mini_cheetah.xml` to train another direction. `python -m scripts.check_leg_geometry` compares reach and knee placement for all three.
+
+## AllGaits training and evaluation
+
+The default AllGaits setup is forward walking with turning on flat ground (0.2–0.8 m/s, yaw 0 or ±0.1–0.4 rad/s). It uses 68-D observations and a Gaussian policy with zero entropy.
+
+```bash
+python -m legged_gym.scripts.train \
+  --task mini_cheetah_allgaits --observation full --gait random \
+  --num_envs 4096 --num_threads 10 --rl_device mps --seed 40 \
+  --max_iterations 201 --experiment_name allgaits --run_name turning_s40 --headless
+
+# Flat turning evaluation (3 speeds x 3 yaw rates + 2 transitions)
+python -m legged_gym.scripts.evaluate_allgaits \
+  --checkpoints logs/allgaits/*_turning_s40/model_200.pt \
+  --suite turning --gaits trot --seeds 100 101 102 \
+  --num-envs 8 --steps 1000 --out results/allgaits_turning_201
+
+# Frozen flat and irregular-terrain evaluation (any task, observation or action width)
+python -m scripts.eval_allgaits_terrain --models <model names from the config>
+```
+
+Terrain models and seeds are listed in [configs/allgaits_terrain_eval.json](configs/allgaits_terrain_eval.json). Resuming (`--resume --checkpoint_path ...`) restores the saved configuration; it is not an exact simulator/RNG resume.
+
+## CPG–Reflex cooperative runner (experimental)
+
+`mini_cheetah_coop_allgaits` combines a frozen 100 Hz AllGaits policy, a 20 Hz CPG residual and a 100 Hz foot-position/phase residual, with a separate runner. It requires an AllGaits checkpoint and its `run_config.json`.
 
 ```bash
 BASE=/path/to/allgaits/model.pt
 python -m legged_gym.scripts.inspect_baseline --checkpoint "$BASE"
-python -m legged_gym.scripts.profile_coop --base-checkpoint "$BASE" --device cpu
 python -m legged_gym.scripts.train_coop --base-checkpoint "$BASE" \
-  --config configs/coop_allgaits.json --stage reflex_only --iterations 100 \
-  --num-envs 64 --device cpu --out logs/reflex_seed40
-python -m unittest discover -s tests -v
+  --config configs/coop_allgaits.json --stage reflex_only \
+  --num-envs 64 --iterations 100 --device cpu --out logs/coop_r_seed40
+python -m legged_gym.scripts.eval_coop --models models.json \
+  --scenario-set configs/coop_scenarios.json --out results/paired --traces
 ```
 
-The base must be a **68D/8D AllGaits** checkpoint with its original
-`run_config.json`; 84D CPG checkpoints are incompatible. Available stages include
-`slow_only`, `sequential`, `cooperative_spatial`, `cooperative_phase`, `no_message`,
-`same_rate_100`, `same_rate_20`, and `monolithic`. Use branch checkpoints for warm
-starts, or `--resume` with identical configuration, source code, runtime versions,
-and learner device for full state recovery.
-Independent merge and the frozen base are evaluation-only methods. Batch size
-and CPU/MPS choice must be profiled for the new runner. Count warm-start data in
-method budgets; iteration counts alone are not interaction-budget equivalence.
+Stages: `reflex_only`, `slow_only`, `sequential` (frozen Reflex, then CPG), `sequential_slow_first` (frozen CPG, then Reflex), `cooperative_spatial`, `cooperative_phase`, `no_message`, `same_rate_100`, `same_rate_20`, `monolithic`. `--resume` performs an exact resume on the same configuration, source and device. `--slow-checkpoint` and `--reflex-checkpoint` are weight-only warm starts. For analysis, install `pip install -e '.[analysis]'` and use `legged_gym.scripts.analyze_coop`.
 
-`eval_coop` consumes a model manifest and a shared scenario manifest, writes
-per-episode CSV and optional traces, and evaluates each scenario's first episode.
-`analyze_coop` reports seed-level summaries, paired hierarchical bootstrap,
-per-terrain/per-gait metrics, and optional figures. `render_coop` produces a
-simulation video. Install `pip install -e '.[analysis]'` for figures/video.
-See [the Korean usage guide](README.ko.md) for complete commands and manifest
-examples. The four supplied scenarios are examples, not a publication test set.
+`configs/coop_energy.json` lets the CPG residual also set stance height and swing clearance (`slow_geometry`). It minimises positive mechanical work subject to a task-reward rate of at least 95% of the frozen base's (`objective: energy_constrained`, EIPO-style Lagrange multiplier), and its first 10 updates fit only the critics. `configs/coop_energy_scenarios.json` adds held-out steps, slippery patches and a lateral push.
 
-Actor velocity/contact are ideal simulated measurements with optional corruption;
-actor slip features are zero. Energy metrics are mechanical, not electrical.
-COT is conditioned on completing a straight course with >1 m net progress;
-report full completion/failure rates alongside paired successful-episode COT.
-No long multi-seed training or hardware validation is implied by the smoke tests.
+## Tests
+
+```bash
+ls tests/test_*.py | sed 's#tests/##; s#\.py$##' | PYTHONPATH=tests:. xargs python -m unittest
+```

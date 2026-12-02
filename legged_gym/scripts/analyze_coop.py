@@ -51,6 +51,13 @@ def analyze(path, reference, out, samples=2000, plots=False):
         rows = list(csv.DictReader(f))
     if not rows:
         raise ValueError("No evaluation rows")
+    metrics = METRICS + tuple(
+        key for key in (
+            "course_exit", "course_exited", "failure_after_course_exit", "max_lateral_deviation_m",
+            "tracking_rmse_x", "tracking_rmse_y", "tracking_rmse_yaw",
+            "joint_offset_rms_rad", "joint_offset_rate_rms_rad_s", "saturation",
+        ) if all(key in row for row in rows)
+    )
     identities = [(r["method"], r["training_seed"], r["scenario"]) for r in rows]
     if len(identities) != len(set(identities)):
         raise ValueError("Duplicate method/seed/scenario rows")
@@ -61,7 +68,7 @@ def analyze(path, reference, out, samples=2000, plots=False):
     output.mkdir(parents=True, exist_ok=True)
     summary = []
     for method in methods:
-        for metric in METRICS:
+        for metric in metrics:
             by_seed = defaultdict(list)
             for row in rows:
                 if row["method"] == method and np.isfinite(numeric(row[metric])):
@@ -86,7 +93,7 @@ def analyze(path, reference, out, samples=2000, plots=False):
         )
         for method in methods
         if method != reference
-        for metric in METRICS
+        for metric in metrics
     ]
     interaction_rows = []
     required = ("base", "reflex_only", "slow_only", "cooperative_spatial")
@@ -148,16 +155,18 @@ def analyze(path, reference, out, samples=2000, plots=False):
             writer = csv.DictWriter(f, fieldnames=list(comparisons[0]))
             writer.writeheader()
             writer.writerows(comparisons)
-    for field in ("gait", "terrain"):
+    for field in ("gait", "terrain", "condition"):
+        if not all(field in row for row in rows):
+            continue
         groups = defaultdict(list)
         for row in rows:
             groups[(row["method"], row["training_seed"], row[field])].append(row)
         with (output / f"metrics_by_{field}.csv").open("w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=["method", "training_seed", field, "episodes", *METRICS])
+            writer = csv.DictWriter(f, fieldnames=["method", "training_seed", field, "episodes", *metrics])
             writer.writeheader()
             for (method, seed, group), values in groups.items():
                 entry = dict(method=method, training_seed=seed, **{field: group}, episodes=len(values))
-                for metric in METRICS:
+                for metric in metrics:
                     valid = [numeric(r[metric]) for r in values if np.isfinite(numeric(r[metric]))]
                     entry[metric] = float(np.mean(valid)) if valid else ""
                 writer.writerow(entry)

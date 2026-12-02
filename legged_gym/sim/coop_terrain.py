@@ -13,7 +13,7 @@ def add_course(world, cfg):
     floor = world.find("geom[@name='floor']")
     floor.set("pos", "0 0 -0.25")
     rng = np.random.default_rng(settings.terrain_seed)
-    length, width = 0.4, 1.5
+    length, width = 0.4, settings.course_half_width
     obstacle_start = rng.uniform(1.4, 2.2)
     obstacle_end = obstacle_start + rng.uniform(0.4, 0.9)
     # Wide start platform plus tiled course, all laid out in world +X.
