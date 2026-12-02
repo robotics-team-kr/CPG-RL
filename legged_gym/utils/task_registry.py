@@ -9,7 +9,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from .agent_factory import create_agent, override_learning_rate, policy_contract
-from .helpers import class_to_dict, get_args, get_load_path, set_seed, update_cfg_from_args, update_class_from_dict
+from .helpers import class_to_dict, get_args, get_load_path, restore_run_config, set_seed, update_cfg_from_args
 
 
 class TaskRegistry:
@@ -34,8 +34,7 @@ class TaskRegistry:
             snapshot = json.loads(path.read_text())
             if snapshot["task"] != name:
                 raise ValueError("Checkpoint task does not match --task")
-            update_class_from_dict(env_cfg, snapshot["env"])
-            update_class_from_dict(train_cfg, snapshot["train"])
+            restore_run_config(env_cfg, train_cfg, snapshot)
         if args is not None:
             update_cfg_from_args(env_cfg, train_cfg, args)
         env_cfg.seed = train_cfg.seed
@@ -52,6 +51,8 @@ class TaskRegistry:
         return env, env_cfg
 
     def make_alg_runner(self, env, name, args=None, train_cfg=None, log_root="default"):
+        if name == "mini_cheetah_coop_allgaits":
+            raise ValueError("Use python -m legged_gym.scripts.train_coop for the dual-rate task")
         args = get_args() if args is None else args
         if train_cfg is None:
             _, train_cfg = self.get_cfgs(name, args)

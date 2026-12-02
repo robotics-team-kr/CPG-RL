@@ -11,7 +11,7 @@ the old implementation's startup transient and timestep-dependent integration.
 import numpy as np
 
 
-def inverse_kinematics(feet, lengths=(0.062, 0.209, 0.18)):
+def inverse_kinematics(feet, lengths=(0.062, 0.209, 0.18), knee_sign=-1):
     """Torso-aligned XYZ at each abduction origin -> (abad, hip, knee).
 
     Input shape is (num_envs, 4, 3), ordered FR, FL, HR, HL. Targets refer to
@@ -24,8 +24,10 @@ def inverse_kinematics(feet, lengths=(0.062, 0.209, 0.18)):
         x = l2*sin(h) + l3*sin(h+k)
         y = s*l1*cos(a) + D*sin(a)
         z = s*l1*sin(a) - D*cos(a)
-    We select the downward-leg branch D >= 0 and negative knee angle.
-    Thus the hip solution uses atan2(+x, D), consistent with the -Y axes.
+    We select the downward-leg branch D >= 0. knee_sign=-1 (negative knee) puts the
+    knee AHEAD of the hip (mini_cheetah.xml); knee_sign=+1 is its sagittal mirror with
+    the knee BEHIND (mini_cheetah_knee_backward.xml). The hip formula covers both. knee_sign may
+    also be per leg, shape (4,), e.g. (+1, +1, -1, -1) for inward knees (mini_cheetah_knee_inward.xml).
 
     Radial projection and numerical clamps keep unreachable inputs finite;
     they are not a joint-limit-aware Cartesian projection. The environment
@@ -41,7 +43,10 @@ def inverse_kinematics(feet, lengths=(0.062, 0.209, 0.18)):
     scale = np.clip(distance, abs(l2 - l3) + 1e-6, l2 + l3 - 1e-6) / distance
     x, planar_z = x * scale, planar_z * scale
     cosine = np.clip((x * x + planar_z * planar_z - l2 * l2 - l3 * l3) / (2 * l2 * l3), -1, 1)
-    knee = -np.arccos(cosine)
+    knee_sign = np.asarray(knee_sign)
+    if knee_sign.shape not in ((), (4,)) or not np.isin(knee_sign, (-1, 1)).all():
+        raise ValueError("knee_sign must be -1/+1, scalar or one per leg")
+    knee = knee_sign * np.arccos(cosine)
     hip = np.arctan2(x, planar_z) - np.arctan2(l3 * np.sin(knee), l2 + l3 * np.cos(knee))
     return np.stack((roll, hip, knee), axis=-1).reshape(feet.shape[0], 12)
 
@@ -87,7 +92,7 @@ class CPG:
         self.omega *= 2 * np.pi
         self.psi *= 2 * np.pi
 
-    def step(self):
+    def step(self, phase_rate=None):
         # r'' + a r' + a^2/4 (r-mu) = 0, exact over one physics tick.
         k = self.cfg.convergence / 2
         error = self.r - self.mu
@@ -100,6 +105,11 @@ class CPG:
             delta = self.theta[:, None, :] - self.theta[:, :, None] - self.phase_bias
             # Coupling affects phase derivative, never the policy's intrinsic omega.
             self.theta_dot += (self.coupling_weights * self.r[:, None, :] * np.sin(delta)).sum(axis=2)
+        if phase_rate is not None:
+            phase_rate = np.asarray(phase_rate)
+            if phase_rate.shape != self.theta.shape or not np.isfinite(phase_rate).all():
+                raise ValueError("Phase rate must be finite and match oscillator shape")
+            self.theta_dot += phase_rate
         self.theta[:] = (self.theta + self.theta_dot * self.dt) % (2 * np.pi)
         self.phi[:] = (self.phi + self.psi * self.dt + np.pi) % (2 * np.pi) - np.pi
         return self.feet()

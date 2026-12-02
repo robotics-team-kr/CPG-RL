@@ -1,0 +1,14 @@
+{
+  "split": "validation",
+  "training_terrain_seeds": [40],
+  "scenarios": [
+    {"id": "flat_walk", "seed": 2000, "gait": "walk", "speed": 0.4, "terrain": "flat", "terrain_seed": 2000},
+    {"id": "flat_trot", "seed": 2001, "gait": "trot", "speed": 0.4, "terrain": "flat", "terrain_seed": 2001},
+    {"id": "irregular_trot", "seed": 2002, "gait": "trot", "speed": 0.4, "terrain": "irregular", "terrain_seed": 2002, "terrain_height": 0.04},
+    {"id": "raised_step_trot", "seed": 2003, "gait": "trot", "speed": 0.4, "terrain": "raised", "terrain_seed": 2003, "terrain_height": 0.04},
+    {"id": "lowered_step_walk", "seed": 2004, "gait": "walk", "speed": 0.4, "terrain": "lowered", "terrain_seed": 2004, "terrain_height": 0.04},
+    {"id": "slippery_trot", "seed": 2005, "gait": "trot", "speed": 0.4, "terrain": "friction", "terrain_seed": 2005},
+    {"id": "lateral_push_trot", "seed": 2006, "gait": "trot", "speed": 0.4, "terrain": "flat", "terrain_seed": 2006,
+     "push_start": 3.0, "push_duration": 0.1, "push_force": [0.0, 40.0, 0.0]}
+  ]
+}

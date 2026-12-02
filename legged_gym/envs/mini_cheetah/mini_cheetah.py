@@ -1,11 +1,29 @@
 """Policy -> CPG -> Cartesian feet -> IK -> torque-limited PD -> MuJoCo."""
 
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
 import numpy as np
 import torch
 from tensordict import TensorDict
 
+from legged_gym import LEGGED_GYM_RESOURCES_DIR
+
 from legged_gym.envs.base.cpg import CPG, inverse_kinematics
 from legged_gym.envs.base.legged_robot import LeggedRobot
+
+
+def asset_knee_sign(asset_file):
+    """Per-leg IK branch (FR, FL, HR, HL) from each knee joint's range: negative = knee ahead of hip, positive = behind."""
+    root = ET.parse(Path(LEGGED_GYM_RESOURCES_DIR) / "robots" / asset_file).getroot()
+    default = root.find(".//default[@class='knee']/joint").get("range")
+    signs = []
+    for leg in ("fr", "fl", "hr", "hl"):
+        low, high = (float(v) for v in (root.find(f".//joint[@name='thigh_{leg}_to_knee_{leg}_j']").get("range") or default).split())
+        if low * high <= 0:
+            raise ValueError("Knee range must not cross zero; the IK branch would be ambiguous")
+        signs.append(1 if low > 0 else -1)
+    return np.array(signs)
 
 
 class MiniCheetah(LeggedRobot):
@@ -14,13 +32,14 @@ class MiniCheetah(LeggedRobot):
     def __init__(self, cfg, **kwargs):
         if cfg.control.mode not in ("cpg", "joint") or cfg.env.observation not in ("full", "medium"):
             raise ValueError("Expected cpg/joint control and full/medium observations")
+        self.knee_sign = asset_knee_sign(cfg.asset.file)
         self.cpg = self.cpg_type(cfg.env.num_envs, cfg.cpg, cfg.sim.dt)
         self.cpg.reset(np.arange(cfg.env.num_envs), np.random.default_rng(cfg.seed))
         feet = self.cpg.feet()[:1].copy()
         # Nominal posture must not depend on sampled geometry or batch size.
         feet[:, :, 0] = getattr(cfg.cpg, "foot_offset", 0.0)
         feet[:, :, 2] = -cfg.cpg.height
-        nominal = inverse_kinematics(feet, cfg.cpg.link_lengths)[0]
+        nominal = inverse_kinematics(feet, cfg.cpg.link_lengths, self.knee_sign)[0]
         cfg.init_state.default_joint_angles = dict(zip(cfg.asset.joint_names, nominal.tolist()))
         self.previous_dof_vel = np.zeros((cfg.env.num_envs, 12))
         super().__init__(cfg, **kwargs)
@@ -28,12 +47,18 @@ class MiniCheetah(LeggedRobot):
     def _before_physics(self):
         self.previous_dof_vel[:] = self.dof_vel
         if self.cfg.control.mode == "cpg":
-            self.cpg.set_actions(self.actions)
+            self.cpg.set_actions(self._get_cpg_actions())
+
+    def _get_cpg_actions(self):
+        return self.actions
+
+    def _get_cpg_feet(self):
+        return self.cpg.step()
 
     def _compute_targets(self):
         if self.cfg.control.mode == "joint":
             return super()._compute_targets()
-        targets = inverse_kinematics(self.cpg.step(), self.cfg.cpg.link_lengths) - self.sim.encoder_bias
+        targets = inverse_kinematics(self._get_cpg_feet(), self.cfg.cpg.link_lengths, self.knee_sign) - self.sim.encoder_bias
         limits = self.sim.model.jnt_range[self.sim.joint_ids]
         return np.clip(targets, limits[:, 0], limits[:, 1])
 
@@ -45,7 +70,7 @@ class MiniCheetah(LeggedRobot):
         # Start with all feet on the ground even when geometry is randomized.
         feet = self.cpg.feet()[ids].copy()
         feet[:, :, 2] = -self.cpg.height[ids]
-        self.sim.qpos[np.ix_(ids, self.sim.qpos_ids)] = inverse_kinematics(feet, self.cfg.cpg.link_lengths)
+        self.sim.qpos[np.ix_(ids, self.sim.qpos_ids)] = inverse_kinematics(feet, self.cfg.cpg.link_lengths, self.knee_sign)
         self.sim.qpos[ids, 2] = self.cpg.height[ids, 0] + 0.0175
 
     def check_termination(self):

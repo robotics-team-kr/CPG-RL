@@ -20,6 +20,22 @@ from legged_gym.utils.helpers import class_to_dict, set_seed
 from legged_gym.utils.task_registry import policy_contract
 
 
+def turning_evaluation_commands():
+    """Common forward/turn scenarios, plus separately reset reversal trials."""
+    commands = {}
+    for speed_name, speed in (("slow", 0.2), ("medium", 0.5), ("fast", 0.8)):
+        for turn_name, yaw in (("straight", 0.0), ("left", 0.3), ("right", -0.3)):
+            commands[f"{speed_name}_{turn_name}"] = ([0.2, 0.0, 0.0], [speed, 0.0, yaw])
+    commands["left_to_right"] = ([0.5, 0.0, 0.3], [0.5, 0.0, -0.3])
+    commands["right_to_left"] = ([0.5, 0.0, -0.3], [0.5, 0.0, 0.3])
+    return commands
+
+
+def pose_yaw(pose):
+    w, x, y, z = pose[:, 3:7].T
+    return np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+
+
 def summarize_evaluation(trials):
     """Pool tracking samples; retain failed and non-settling trials in rate denominators."""
     steps = sum(row["tracked_steps"] for row in trials)
@@ -42,6 +58,18 @@ def summarize_evaluation(trials):
         summary[f"rmse_{axis}"] = (
             math.sqrt(sum((row[f"rmse_{axis}"] or 0) ** 2 * row["tracked_steps"] for row in trials) / steps)
             if steps
+            else None
+        )
+    for key in ("action_clipped_fraction", "action_boundary_fraction", "raw_action_abs_mean", "mean_yaw_rate"):
+        if all(key in row for row in trials):
+            summary[key] = sum((row[key] or 0) * row["tracked_steps"] for row in trials) / steps if steps else None
+    for key in ("max_lateral_deviation_m", "max_heading_deviation_rad", "forward_displacement_m"):
+        if all(key in row for row in trials):
+            summary[f"mean_{key}"] = float(np.mean([row[key] for row in trials]))
+    if all("max_lateral_deviation_m" in row for row in trials):
+        summary["corridor_exit_fraction"] = (
+            sum(row["max_lateral_deviation_m"] >= 1.4 for row in trials) / len(trials)
+            if all(row.get("straight_command", True) for row in trials)
             else None
         )
     return summary
@@ -69,6 +97,14 @@ def evaluate(env, policy, args, cfg):
             set_seed(seed)
             env.rng = np.random.default_rng(seed)
             env.reset()
+            origin = env.sim.qpos[:, :7].copy()
+            initial_yaw = previous_yaw = pose_yaw(origin)
+            heading = np.zeros(env.num_envs)
+            max_heading = np.zeros(env.num_envs)
+            max_lateral = np.zeros(env.num_envs)
+            forward = np.zeros(env.num_envs)
+            action_sums = np.zeros((env.num_envs, 3))
+            yaw_sum = np.zeros(env.num_envs)
             active = np.ones(env.num_envs, dtype=bool)
             counts = np.zeros(env.num_envs, dtype=int)
             survival_steps = np.zeros(env.num_envs, dtype=int)
@@ -88,12 +124,30 @@ def evaluate(env, policy, args, cfg):
                 for step in range(count):
                     if not active.any():
                         break
-                    obs, _, done, _ = env.step(policy(obs.to(args.rl_device)))
+                    action = policy(obs.to(args.rl_device))
+                    raw = action.detach().cpu().numpy()
+                    obs, _, done, _ = env.step(action)
+                    # Captured before auto-reset, including a failed terminal step.
+                    pose = env.last_diagnostic_pose
+                    yaw = pose_yaw(pose)
+                    heading[active] += ((yaw - previous_yaw + np.pi) % (2 * np.pi) - np.pi)[active]
+                    previous_yaw = yaw
+                    max_heading[active] = np.maximum(max_heading[active], np.abs(heading[active]))
+                    delta = pose[:, :2] - origin[:, :2]
+                    lateral = -np.sin(initial_yaw) * delta[:, 0] + np.cos(initial_yaw) * delta[:, 1]
+                    max_lateral[active] = np.maximum(max_lateral[active], np.abs(lateral[active]))
+                    forward[active] = (np.cos(initial_yaw) * delta[:, 0] + np.sin(initial_yaw) * delta[:, 1])[active]
                     if np.any(active & done.numpy() & ~env.terminated_buf):
                         raise RuntimeError("Evaluation timed out; its episode horizon must include warmup and tracking")
                     failed = active & env.terminated_buf
                     survival_steps[active] += 1
                     if stage == "tracking":
+                        bound = env.cfg.control.clip_actions
+                        action_sums[active, 2] += np.abs(raw[active]).mean(axis=1)
+                        if bound is not None:
+                            action_sums[active, 0] += (np.abs(raw[active]) > bound).mean(axis=1)
+                            action_sums[active, 1] += (np.abs(raw[active]) >= 0.95 * bound).mean(axis=1)
+                        yaw_sum[active] += env.last_tracking_velocity[active, 2]
                         error = env.last_tracking_velocity - target
                         absolute[active] += np.abs(error[active])
                         squared[active] += np.square(error[active])
@@ -113,6 +167,8 @@ def evaluate(env, policy, args, cfg):
                     "scenario": name,
                     "seed": int(seed),
                     "env": index,
+                    "straight_command": bool(np.all(np.asarray([warmup_command, command])[:, 1:] == 0)),
+                    "target_command": list(command),
                     "tracked_steps": int(counts[index]),
                     "failed": bool(not active[index]),
                     "failure_stage": failure_stage[index],
@@ -120,7 +176,16 @@ def evaluate(env, policy, args, cfg):
                     "contact_failure": bool(contact[index]),
                     "survival_s": float(survival_steps[index] * env.dt),
                     "settling_time_s": float(settling[index]) if np.isfinite(settling[index]) else None,
+                    "max_lateral_deviation_m": float(max_lateral[index]),
+                    "max_heading_deviation_rad": float(max_heading[index]),
+                    "final_heading_deviation_rad": float(heading[index]),
+                    "forward_displacement_m": float(forward[index]),
+                    "mean_yaw_rate": float(yaw_sum[index] / counts[index]) if counts[index] else None,
                 }
+                for column, metric in enumerate(
+                    ("action_clipped_fraction", "action_boundary_fraction", "raw_action_abs_mean")
+                ):
+                    row[metric] = float(action_sums[index, column] / counts[index]) if counts[index] else None
                 for column, axis in enumerate(("x", "y", "yaw")):
                     row[f"mae_{axis}"] = float(absolute[index, column] / counts[index]) if counts[index] else None
                     row[f"rmse_{axis}"] = (
@@ -145,7 +210,7 @@ def evaluate(env, policy, args, cfg):
                 )
     checkpoint = Path(args.checkpoint_path).resolve()
     protocol = {
-        "version": 1,
+        "version": 2,
         "seeds": list(seeds),
         "num_envs": env.num_envs,
         "dt": env.dt,
@@ -158,9 +223,18 @@ def evaluate(env, policy, args, cfg):
         "observation_noise": False,
         "domain_randomization": False,
         "reset_distribution": "Task root XY/yaw and configured CPG geometry, controlled by evaluation seeds",
+        "trajectory_frame": "Initial root XY and heading, including warmup through first failure/end; open-loop zero yaw-rate command, no heading controller",
+        "corridor_half_width_m": 1.4,
     }
     if hasattr(env.cfg, "gait"):
         protocol["gait"] = class_to_dict(env.cfg.gait)
+    if any(not np.all(np.asarray(pair)[:, 1:] == 0) for pair in cfg.commands.values()):
+        protocol["version"] = 3
+        protocol["trajectory_frame"] = (
+            "Initial root XY and heading through first failure/end; commanded turns included. "
+            "Geometric lateral/heading displacement is not turn-path tracking error."
+        )
+        protocol["corridor_scope"] = "Only scenarios with zero lateral/yaw commands in both warmup and tracking"
     protocol_digest = hashlib.sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()
     report = {
         "task": args.task,
@@ -178,6 +252,8 @@ def evaluate(env, policy, args, cfg):
             "survival": "Time observed before first failure or end of trial, including warmup; bounded by trial duration.",
             "settling": "First continuous all-axis tolerance window; time from command change. Null if not reached.",
             "mean_settling_time_s": "Mean among responders only; always interpret alongside settled_fraction and failure_rate.",
+            "actions": "Tracked samples only. Clipped: abs(raw action) > bound; boundary: abs(raw action) >= 0.95*bound. Bounded policies can still saturate near the boundary.",
+            "trajectory": "Initial-heading frame, including warmup and the first failure sample; no post-reset samples. Heading deviation is unwrapped. Lateral exit is diagnostic, not termination.",
         },
         "summary": summaries,
         "trials": trials,
@@ -203,6 +279,8 @@ def play(args):
     args.play = True
     # Evaluate every checkpoint with the current task's common protocol.
     evaluation_cfg = task_registry.get_cfgs(args.task)[1].evaluation
+    if getattr(args, "eval_suite", "straight") == "turning":
+        evaluation_cfg.commands = turning_evaluation_commands()
     env_cfg, train_cfg = task_registry.get_cfgs(args.task, args)
     evaluating = getattr(args, "evaluate", False)
     env_cfg.env.num_envs = args.num_envs or (evaluation_cfg.num_envs if evaluating else 1)
@@ -213,6 +291,9 @@ def play(args):
     env_cfg.domain_rand.randomize_encoder_bias = False
     env_cfg.domain_rand.randomize_com = False
     env_cfg.commands.ranges = env_cfg.commands.limit_ranges
+    if (evaluating or args.velocity is not None) and hasattr(env_cfg.commands, "turning_mixture"):
+        # Explicit evaluation/playback commands must bypass the training mixture.
+        env_cfg.commands.turning_mixture = False
     if evaluating:
         env_cfg.commands.heading_command = False
         env_cfg.commands.standing_fraction = 0.0

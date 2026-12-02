@@ -18,7 +18,8 @@ class MiniCheetahCfg(LeggedRobotCfg):
         observation = "full"  # full or medium; both actor and critic use the same feedback.
 
     class asset(LeggedRobotCfg.asset):
-        file = "mini_cheetah/mini_cheetah.xml"
+        # Knees point inward: front behind the hip, hind ahead. Saved runs restore their own asset and IK branch.
+        file = "mini_cheetah/mini_cheetah_knee_inward.xml"
         root_body = mass_body = "body"
         joint_names = [
             name
@@ -113,11 +114,11 @@ class MiniCheetahJointPPO(MiniCheetahPPO):
 
 
 class MiniCheetahAllGaitsCfg(MiniCheetahCfg):
-    """AllGaits-inspired forward locomotion; Mini Cheetah, not the paper's Go1.
+    """AllGaits-based forward/turning experiment on Mini Cheetah.
 
     Uses the paper's coupling, 8-D action, implicit gait feedback, transition
-    interval and reward structure. Keeps this project's PD/dynamics settings
-    and narrower speed/geometry ranges; this is not a full reproduction.
+    interval. Adds signed yaw commands and yaw tracking to the forward baseline;
+    this is not a full reproduction. Saved runs restore their own configuration.
     """
 
     class env(MiniCheetahCfg.env):
@@ -138,16 +139,48 @@ class MiniCheetahAllGaitsCfg(MiniCheetahCfg):
         resampling_time = 3.0
 
     class commands(MiniCheetahCfg.commands):
-        ranges = [[0.2, 0.8], [0.0, 0.0], [0.0, 0.0]]
+        ranges = [[0.2, 0.8], [0.0, 0.0], [-0.4, 0.4]]
         limit_ranges = ranges
         standing_fraction = 0.0
+        turning_mixture = True
+        straight_yaw_fraction = 1.0 / 3.0
+        minimum_turn_rate = 0.1  # rad/s; used only by turning_mixture
 
     class rewards(MiniCheetahCfg.rewards):
-        # AllGaits Table I; the base class applies dt once.
-        scales = {"tracking_x": 3.0, "lateral_vertical_velocity": -2.0, "all_body_ang_vel": -0.1, "power": -0.001}
+        # Current turning experiment; the base class applies dt once.
+        scales = {
+            "tracking_x": 3.0,
+            "lateral_vertical_velocity": -2.0,
+            "roll_pitch_ang_vel": -0.1,
+            "power": -0.001,
+            "tracking_yaw": 1.0,
+        }
+
+
+class MiniCheetahAllGaitsGeometryCfg(MiniCheetahAllGaitsCfg):
+    """Matched control for geometry actions: wider per-episode stance/clearance sampling, observed by the policy."""
+
+    class cpg(MiniCheetahAllGaitsCfg.cpg):
+        height_range = [0.22, 0.32]  # feasible for both knee branches (scripts/check_leg_geometry.py)
+        clearance_range = [0.02, 0.10]
+        observe_geometry = True
+
+
+class MiniCheetahAllGaitsGeometryActionCfg(MiniCheetahAllGaitsGeometryCfg):
+    """The policy sets stance height and swing clearance (two extra actions within the same ranges)."""
+
+    class env(MiniCheetahAllGaitsGeometryCfg.env):
+        num_actions = 10
+
+    class cpg(MiniCheetahAllGaitsGeometryCfg.cpg):
+        geometry_actions = True
+        geometry_tau = 0.05  # s; first-order filter on the commanded geometry
 
 
 class MiniCheetahAllGaitsPPO(MiniCheetahPPO):
+    class algorithm(MiniCheetahPPO.algorithm):
+        entropy_coef = 0.0
+
     class runner(MiniCheetahPPO.runner):
         experiment_name = "mini_cheetah_allgaits"
 
