@@ -11,7 +11,11 @@ class MiniCheetahAllGaits(MiniCheetah):
     cpg_type = AllGaitsCPG
 
     def __init__(self, cfg, **kwargs):
-        expected = 10 if getattr(cfg.cpg, "geometry_actions", False) else 8
+        expected = (
+            8
+            + (2 if getattr(cfg.cpg, "geometry_actions", False) else 0)
+            + (4 if getattr(cfg.cpg, "direction_action", False) else 0)
+        )
         if cfg.env.num_actions != expected or cfg.control.mode != "cpg":
             raise ValueError(f"AllGaits requires {expected} actions and CPG control")
         if cfg.gait.name != "random" and cfg.gait.name not in cfg.cpg.gait_contact_times:

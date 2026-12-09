@@ -111,7 +111,7 @@ def get_args(argv=None, *, playback=False):
     parser = argparse.ArgumentParser(description="Mini Cheetah: CPU MuJoCo physics + PPO")
     parser.add_argument(
         "--task",
-        choices=["mini_cheetah_cpg", "mini_cheetah_joint", "mini_cheetah_allgaits", "mini_cheetah_allgaits_geometry", "mini_cheetah_allgaits_geometry_action"],
+        choices=["mini_cheetah_cpg", "mini_cheetah_joint", "mini_cheetah_allgaits", "mini_cheetah_allgaits_geometry", "mini_cheetah_allgaits_geometry_action", "mini_cheetah_allgaits_psi", "mini_cheetah_allgaits_psi_phi"],
         default="mini_cheetah_cpg",
     )
     parser.add_argument("--rl_device", "--rl-device", default="auto")

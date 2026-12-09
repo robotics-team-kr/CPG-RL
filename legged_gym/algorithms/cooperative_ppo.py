@@ -11,6 +11,7 @@ from legged_gym.utils.coop_io import atomic_save, module_hash
 from legged_gym.utils.helpers import class_to_dict
 
 from .cooperative_actor_critic import Agent, SharedActor
+from .history_encoder import HORIZON, STRIDE, HistoryEncoder, StateEstimator
 from .multi_rate_rollout import DecisionBuffer
 
 
@@ -32,6 +33,11 @@ class PPOSettings:
     value_normalization: bool = True
     joint_initial_std: float = 0.032  # calibrated against initial gated-foot exploration, not terrain outcomes
     critic_warmup_iterations: int = 0  # first N updates fit critics only; actors stay at their initial policy
+    encoder_latent: int = 32
+    encoder_lr: float = 0.0003
+    head_lr: float = 0.001
+    representation_steps: int = 50  # SPR/head gradient steps per iteration on the latest rollout
+    representation_batch: int = 512
 
 
 class CooperativePPO:
@@ -45,16 +51,26 @@ class CooperativePPO:
             raise ValueError("Invalid rollout/PPO settings")
         if p.critic_warmup_iterations < 0:
             raise ValueError("critic_warmup_iterations must be nonnegative")
-        if stage == "monolithic" and env.slow_action_dim != 8:
-            raise ValueError("The monolithic shared actor supports the 8-D slow action only")
         if not np.isfinite(p.joint_initial_std) or not np.exp(-5) <= p.joint_initial_std <= np.e:
             raise ValueError("joint_initial_std lies outside the actor's log_std bounds")
-        obs = env.observations_coop()
+        self.encoder = (
+            HistoryEncoder(env.history.shape[2], env.efference_dim, p.encoder_latent).to(self.device)
+            if env.settings.encoder else None
+        )
+        self.estimator = StateEstimator.load(env.settings.estimator, self.device) if env.settings.estimator else None
+        obs = self.observe()
         critic_dim = obs["critic"].shape[1]
-        self.shared = SharedActor().to(self.device) if stage == "monolithic" else None
+        self.shared = (
+            SharedActor(
+                obs["slow"].shape[1], obs["reflex"].shape[1],
+                env.slow_action_dim, env.reflex_action_dim, p.hidden,
+            ).to(self.device)
+            if stage == "monolithic" else None
+        )
         self.agents = {
             role: Agent(
-                223 if self.shared is not None else dim, critic_dim, actions, p.hidden,
+                (obs["slow"].shape[1] + obs["reflex"].shape[1]) if self.shared is not None else dim,
+                critic_dim, actions, p.hidden,
                 role == "reflex" and env.settings.residual_mode != "joint",
             ).to(
                 self.device
@@ -89,11 +105,60 @@ class CooperativePPO:
             for role, agent in self.agents.items()
         }
         self.shared_optimizer = torch.optim.Adam(self.shared.parameters(), lr=p.lr_reflex) if self.shared else None
+        if self.encoder is not None:
+            self.encoder_optimizer = torch.optim.Adam(self.encoder.representation_parameters(), lr=p.encoder_lr)
+            self.head_optimizer = torch.optim.Adam(self.encoder.head_parameters(), lr=p.head_lr)
         self.iteration, self.total_steps = 0, 0
         # EIPO-style dual state; the reference is the base-only task reward rate (measure_task_reference).
         self.task_reference = None
         self.base_hash = module_hash(base)
         self.last_durations = {}
+
+    @torch.no_grad()
+    def observe(self):
+        """Environment observations with estimated sensing and history-encoder features.
+
+        Estimator: estimated linear velocity/contact replace the true ones in every copy of the base observation.
+        Encoder: z -> slow and critic; 1-step sensory prediction error -> reflex.
+        """
+        obs = self.env.observations_coop()
+        if not self.env.keeps_history:
+            return obs
+        self.env.sync_history()
+        window = torch.as_tensor(self.env.window(), dtype=torch.float32, device=self.device)
+        if self.estimator is not None:
+            velocity, logits = self.estimator(window)
+            contact = torch.sigmoid(logits).cpu()
+            self.env.estimated_contact[:] = (contact > 0.5).numpy()
+            for key in ("base", "slow", "reflex"):
+                obs[key][:, 3:6] = velocity.cpu()
+                obs[key][:, 12:16] = (contact > 0.5).float()
+            obs["reflex"] = torch.cat((obs["reflex"], contact), 1)
+        if self.encoder is not None:
+            history = torch.as_tensor(self.env.history[:, -2:], dtype=torch.float32, device=self.device)
+            efference = torch.as_tensor(self.env.efference, dtype=torch.float32, device=self.device)
+            valid = torch.as_tensor(self.env.history_age >= 1, dtype=torch.float32, device=self.device)
+            z, error = (x.cpu() for x in self.encoder.features(window, history[:, 0], history[:, 1], efference, valid))
+            obs["slow"] = torch.cat((obs["slow"], z), 1)
+            obs["reflex"] = torch.cat((obs["reflex"], error, valid.cpu()[:, None]), 1)
+            obs["critic"] = torch.cat((obs["critic"], z), 1)
+            obs["window"] = window.cpu()
+        return obs
+
+    @torch.no_grad()
+    def terminal_critic(self, info):
+        critic = info["terminal"]["critic"]
+        if self.encoder is None:
+            return critic
+        window = torch.as_tensor(self.env.terminal_window, dtype=torch.float32, device=self.device)
+        return torch.cat((critic, self.encoder.encode(window).cpu()), 1)
+
+    def critic_input(self, data, batch):
+        """Critic input with a fresh, differentiable latent so the value loss trains the encoder online."""
+        if self.encoder is None:
+            return data["critic"][batch]
+        z = self.encoder.encode(data["window"][batch])
+        return torch.cat((data["critic"][batch][:, : -z.shape[1]], z), 1)
 
     def actor_obs(self, obs, role):
         return torch.cat((obs["slow"], obs["reflex"]), dim=-1) if self.shared else obs[role]
@@ -118,7 +183,13 @@ class CooperativePPO:
         p, n = self.params, self.env.num_envs
         buffers = {role: DecisionBuffer(n, p.gamma, getattr(p, "lam_" + role)) for role in self.agents}
         pending = {role: [None] * n for role in self.agents}
-        obs = self.env.observations_coop()
+        obs = self.observe()
+        if self.encoder is not None:
+            self.encoder.frame_norm.update(torch.as_tensor(self.env.history[:, -1], dtype=torch.float32, device=self.device))
+            self.encoder.efference_norm.update(torch.as_tensor(self.env.efference, dtype=torch.float32, device=self.device))
+            obs = self.observe()
+        representation = {k: [] for k in ("window", "previous", "current", "efference", "valid", "keep", "episode")}
+        episode_id = np.zeros(n, dtype=int)
         # Update only before collection; no statistic changes between sampling and PPO ratio evaluation.
         for role in self.train_roles:
             agent = self.agents[role]
@@ -149,6 +220,7 @@ class CooperativePPO:
                 if draining and role == "slow":
                     continue
                 x, state, action, logp, value = self.actions(obs, role, ids, critic=pre_decision_critic)
+                windows = obs["window"][ids].numpy() if self.encoder is not None else None
                 for j, i in enumerate(ids):
                     if pending[role][i] is not None:
                         raise RuntimeError("Attempted to replace a pending decision")
@@ -161,23 +233,40 @@ class CooperativePPO:
                         reward=0.0,
                         duration=0,
                     )
+                    if windows is not None:
+                        pending[role][i]["window"] = windows[j]
                     if self.shared and role == "slow":
                         sampled_slow[i] = (x[j], action[j], logp[j])
                     elif self.shared:
-                        sx, sa, sl = sampled_slow.get(i, (np.zeros(223), np.zeros(8), 0.0))
+                        sx, sa, sl = sampled_slow.get(
+                            i,
+                            (np.zeros(self.shared.norm.mean.shape[0]), np.zeros(self.env.slow_action_dim), 0.0),
+                        )
                         pending[role][i].update(slow_obs=sx, slow_action=sa, slow_due=float(i in sampled_slow))
                         pending[role][i]["logp"] += sl
                 getattr(self.env, "set_" + role)(action, ids)
                 # Crucial: R sees the current S action, with no future physics observations.
-                obs = self.env.observations_coop()
+                obs = self.observe()
             base_actions = self.base(obs["base"].to(self.device)).cpu()
-            next_obs, reward, done, info = self.env.step_coop(base_actions, active)
+            _, reward, done, info = self.env.step_coop(base_actions, active)
             reward, done, timeouts = reward.numpy(), done.numpy(), info["time_outs"].numpy()
+            if self.encoder is not None:
+                # Pre-reset frames of continuing environments; terminal steps are left out of representation data.
+                representation["window"].append(self.env.window())
+                representation["previous"].append(self.env.history[:, -2].copy())
+                representation["current"].append(self.env.history[:, -1].copy())
+                representation["efference"].append(self.env.efference.copy())
+                representation["valid"].append(self.env.history_age >= 1)
+                representation["keep"].append(active & ~done)
+                representation["episode"].append(episode_id.copy())
+                episode_id = episode_id + done
+            next_obs = self.observe()
+            terminal_critic = self.terminal_critic(info)
             for role in pending:
                 end = active & ((getattr(self.env, role + "_countdown") == 0) | done)
                 # Value inputs are pre-next-S-decision states, including countdown and held past S.
                 state = next_obs["critic"].clone()
-                state[done] = info["terminal"]["critic"][done]
+                state[done] = terminal_critic[done]
                 next_values = self.agents[role].value(state.to(self.device)).cpu().numpy()
                 for i in np.flatnonzero(active):
                     row = pending[role][i]
@@ -207,6 +296,9 @@ class CooperativePPO:
             for role, buf in buffers.items()
         }
         self.last_rates = dict(task_rate=task_sum / actual_steps, energy_rate=energy_sum / actual_steps)
+        self.representation_data = (
+            {k: np.stack(v) for k, v in representation.items()} if self.encoder is not None else None
+        )
         return buffers, episodes, actual_steps
 
     @torch.no_grad()
@@ -217,7 +309,7 @@ class CooperativePPO:
         for _ in range(steps):
             env.set_slow(np.zeros((n, env.slow_action_dim)), np.arange(n))
             env.set_reflex(np.zeros((n, env.reflex_action_dim)), np.arange(n))  # zero foot/phase offsets
-            obs = env.observations_coop()
+            obs = self.observe()
             _, _, _, info = env.step_coop(self.base(obs["base"].to(self.device)).cpu())
             total += float(info["task_reward"].sum())
             count += n
@@ -272,14 +364,20 @@ class CooperativePPO:
                     surrogate = -torch.minimum(
                         ratio * advantage, ratio.clamp(1 - p.clip, 1 + p.clip) * advantage
                     ).mean()
-                    value_error = agent.value(data["critic"][batch]) - data["return"][batch]
+                    value_error = agent.value(self.critic_input(data, batch)) - data["return"][batch]
                     value_loss = (value_error / agent.return_norm.var[0].sqrt()).square().mean()
                     actor_weight = float(self.iteration >= p.critic_warmup_iterations)
                     loss = actor_weight * (surrogate - p.entropy * entropy.mean()) + 0.5 * value_loss
                     optimizer.zero_grad()
                     if self.shared_optimizer:
                         self.shared_optimizer.zero_grad()
+                    if self.encoder is not None:
+                        self.encoder_optimizer.zero_grad()
                     loss.backward()
+                    if self.encoder is not None:
+                        # Only the value loss reaches the encoder: actor inputs hold detached latents.
+                        torch.nn.utils.clip_grad_norm_(self.encoder.representation_parameters(), p.max_grad_norm)
+                        self.encoder_optimizer.step()
                     parameters = list(agent.parameters()) + (list(self.shared.parameters()) if self.shared else [])
                     norm = torch.nn.utils.clip_grad_norm_(parameters, p.max_grad_norm)
                     if not torch.isfinite(norm):
@@ -295,21 +393,67 @@ class CooperativePPO:
             stats[role + "_kl"] = float(np.mean(kls))
             stats[role + "_grad_norm"] = float(np.mean(gradients)) if gradients else 0.0
             stats[role + "_decisions"] = len(data["obs"])
+        if self.encoder is not None:
+            stats.update(self.update_representation())
         if module_hash(self.base) != self.base_hash:
             raise RuntimeError("Frozen base parameters/normalizer changed")
         self.iteration += 1
         return stats
 
+    def update_representation(self):
+        """SPR latent prediction and the Reflex heads on the latest rollout (time, env) arrays."""
+        p, d = self.params, self.representation_data
+        T = len(d["keep"])
+        span = STRIDE * HORIZON
+        t_idx, e_idx = np.nonzero(d["keep"])
+        # SPR anchors need every future frame target in the same episode and kept.
+        ahead = t_idx + span < T
+        future_t = np.clip(t_idx + span, 0, T - 1)
+        same = ahead & (d["episode"][future_t, e_idx] == d["episode"][t_idx, e_idx])
+        for k in range(1, HORIZON + 1):
+            tk = np.clip(t_idx + STRIDE * k, 0, T - 1)
+            same &= d["keep"][tk, e_idx]
+        anchors = np.flatnonzero(same)
+        tensor = lambda x: torch.as_tensor(x, dtype=torch.float32, device=self.device)
+        rng = np.random.default_rng(self.iteration)
+        spr_losses, forward_losses = [], []
+        for _ in range(p.representation_steps):
+            if len(anchors):
+                pick = anchors[rng.integers(len(anchors), size=min(p.representation_batch, len(anchors)))]
+                t, e = t_idx[pick], e_idx[pick]
+                future = np.stack([d["window"][t + STRIDE * k, e] for k in range(1, HORIZON + 1)], 1)
+                commands = np.stack([d["efference"][t + STRIDE * (k - 1) + 1, e] for k in range(1, HORIZON + 1)], 1)
+                spr = self.encoder.spr_loss(tensor(d["window"][t, e]), tensor(future), tensor(commands))
+                self.encoder_optimizer.zero_grad()
+                spr.backward()
+                torch.nn.utils.clip_grad_norm_(self.encoder.representation_parameters(), p.max_grad_norm)
+                self.encoder_optimizer.step()
+                self.encoder.update_target()
+                spr_losses.append(float(spr.detach()))
+            pick = rng.integers(len(t_idx), size=min(p.representation_batch, len(t_idx)))
+            t, e = t_idx[pick], e_idx[pick]
+            forward_loss = self.encoder.head_loss(
+                tensor(d["previous"][t, e]), tensor(d["current"][t, e]), tensor(d["efference"][t, e]), tensor(d["valid"][t, e])
+            )
+            self.head_optimizer.zero_grad()
+            forward_loss.backward()
+            self.head_optimizer.step()
+            forward_losses.append(float(forward_loss.detach()))
+        return dict(
+            spr_loss=float(np.mean(spr_losses)) if spr_losses else float("nan"),
+            forward_loss=float(np.mean(forward_losses)),
+        )
+
     @torch.no_grad()
     def act_step(self, deterministic=True, active=None):
-        obs = self.env.observations_coop()
+        obs = self.observe()
         active = np.ones(self.env.num_envs, dtype=bool) if active is None else active
         for role in ("slow", "reflex"):
             ids = np.flatnonzero(active & (getattr(self.env, role + "_countdown") == 0))
             if len(ids):
                 _, _, action, _, _ = self.actions(obs, role, ids, deterministic)
                 getattr(self.env, "set_" + role)(action, ids)
-                obs = self.env.observations_coop()
+                obs = self.observe()
         return self.env.step_coop(self.base(obs["base"].to(self.device)).cpu(), active)
 
     def save(self, path):
@@ -336,6 +480,11 @@ class CooperativePPO:
                 optimizers={k: v.state_dict() for k, v in self.optimizers.items()},
                 shared=self.shared.state_dict() if self.shared else None,
                 shared_optimizer=self.shared_optimizer.state_dict() if self.shared_optimizer else None,
+                encoder=self.encoder.state_dict() if self.encoder is not None else None,
+                encoder_optimizers=(
+                    dict(representation=self.encoder_optimizer.state_dict(), heads=self.head_optimizer.state_dict())
+                    if self.encoder is not None else None
+                ),
                 environment=self.env.state_dict(),
                 torch_rng=torch.get_rng_state(),
                 numpy_rng=np.random.get_state(),
@@ -350,7 +499,12 @@ class CooperativePPO:
         state = torch.load(path, map_location="cpu", weights_only=False)
         if state["audit"]["checkpoint_sha256"] != self.audit["checkpoint_sha256"]:
             raise ValueError("Residual checkpoint uses a different frozen base")
-        for key, default in (("residual_mode", "spatial"), ("compact_spatial_actions", False)):
+        for key, default in (
+            ("residual_mode", "spatial"),
+            ("compact_spatial_actions", False),
+            ("direction_enabled", False),
+            ("direction_scale", 1.0),
+        ):
             if state["settings"].get(key, default) != getattr(self.env.settings, key):
                 raise ValueError(f"Residual action contract mismatch: {key}")
         if resume and (
@@ -379,6 +533,13 @@ class CooperativePPO:
             self.shared.load_state_dict(state["shared"])
             if resume:
                 self.shared_optimizer.load_state_dict(state["shared_optimizer"])
+        if self.encoder is not None:
+            if state.get("encoder") is None:
+                raise ValueError("History-encoder checkpoint required")
+            self.encoder.load_state_dict(state["encoder"])
+            if resume:
+                self.encoder_optimizer.load_state_dict(state["encoder_optimizers"]["representation"])
+                self.head_optimizer.load_state_dict(state["encoder_optimizers"]["heads"])
         if resume:
             self.env.load_state_dict(state["environment"])
             self.iteration, self.total_steps = state["iteration"], state["total_steps"]

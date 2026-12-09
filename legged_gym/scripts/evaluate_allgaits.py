@@ -10,6 +10,8 @@ from legged_gym.scripts.play import play
 from legged_gym.utils.coop_io import file_hash, source_hash
 from legged_gym.utils.helpers import get_args
 
+ALLGAITS_TASKS = ("mini_cheetah_allgaits", "mini_cheetah_allgaits_psi", "mini_cheetah_allgaits_psi_phi")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -34,7 +36,7 @@ def main():
     rows, provenance = [], []
     for index, path in enumerate(paths):
         snapshot = json.loads((path.parent / "run_config.json").read_text())
-        if snapshot["task"] != "mini_cheetah_allgaits":
+        if snapshot["task"] not in ALLGAITS_TASKS:
             parser.error(f"Not an AllGaits checkpoint: {path}")
         label = f"{index:02d}_{path.parent.name}_{path.stem}"
         run_name = snapshot["train"]["runner"].get("run_name") or path.parent.name
@@ -52,7 +54,7 @@ def main():
             directory.mkdir(parents=True, exist_ok=True)
             cli = [
                 "--task",
-                "mini_cheetah_allgaits",
+                snapshot["task"],
                 "--checkpoint_path",
                 str(path),
                 "--gait",

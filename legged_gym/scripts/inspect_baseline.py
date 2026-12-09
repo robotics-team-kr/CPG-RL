@@ -9,7 +9,7 @@ from legged_gym.utils.coop_io import load_base
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--task", default="mini_cheetah_allgaits", choices=["mini_cheetah_allgaits"])
+    parser.add_argument("--task", default="mini_cheetah_allgaits", choices=["mini_cheetah_allgaits", "mini_cheetah_allgaits_psi", "mini_cheetah_allgaits_psi_phi"])
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--output")
     args = parser.parse_args()

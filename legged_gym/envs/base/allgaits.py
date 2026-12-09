@@ -46,6 +46,8 @@ class AllGaitsCPG(CPG):
         self.penetration = np.full((num_envs, 1), cfg.penetration)
         # Optional policy control of stance height and swing clearance (two extra actions, all legs).
         self.geometry_actions = getattr(cfg, "geometry_actions", False)
+        self.direction_action = getattr(cfg, "direction_action", False)
+        self.observe_direction = getattr(cfg, "observe_direction", False)
         self.observe_geometry = getattr(cfg, "observe_geometry", False) or self.geometry_actions
         self.height_target, self.clearance_target = self.height.copy(), self.clearance.copy()
         if self.geometry_actions and not (cfg.randomize_geometry and getattr(cfg, "geometry_tau", 0) > 0):
@@ -70,20 +72,32 @@ class AllGaitsCPG(CPG):
         if self.geometry_actions:  # targets start at the sampled geometry until the first action
             self.height_target[ids], self.clearance_target[ids] = self.height[ids], self.clearance[ids]
 
-    def set_actions(self, actions):
+    def set_actions(self, actions, direction=None):
         actions = np.asarray(actions)
-        width = 10 if self.geometry_actions else 8
-        if actions.shape != (len(self.r), width) or not np.isfinite(actions).all():
-            raise ValueError(f"AllGaits requires finite actions with shape (num_envs, {width})")
+        geometry = 2 if self.geometry_actions else 0
+        if direction is None and self.direction_action:
+            width = 8 + geometry + 4
+            if actions.shape != (len(self.r), width) or not np.isfinite(actions).all():
+                raise ValueError(f"AllGaits requires finite actions with shape (num_envs, {width})")
+            direction = actions[:, 8 + geometry:]
+            actions = actions[:, :8 + geometry]
+        else:
+            width = 8 + geometry
+            if actions.shape != (len(self.r), width) or not np.isfinite(actions).all():
+                raise ValueError(f"AllGaits requires finite actions with shape (num_envs, {width})")
         if self.geometry_actions:
-            a = np.clip(actions[:, 8:], -1, 1)
+            a = np.clip(actions[:, 8:10], -1, 1)
             for dest, column, bounds in ((self.height_target, 0, self.cfg.height_range),
                                          (self.clearance_target, 1, self.cfg.clearance_range)):
                 dest[:, 0] = bounds[0] + (a[:, column] + 1) * 0.5 * (bounds[1] - bounds[0])
             actions = actions[:, :8]
-        # Reuse the amplitude/frequency scaling; AllGaits has no direction action.
-        super().set_actions(np.concatenate((actions, np.zeros((len(self.r), 4))), axis=1))
-        self.psi.fill(0)
+        if direction is None:
+            direction = np.zeros((len(self.r), 4))
+        else:
+            direction = np.asarray(direction)
+            if direction.shape != (len(self.r), 4) or not np.isfinite(direction).all():
+                raise ValueError("Direction rate must be finite and have shape (num_envs, 4)")
+        super().set_actions(np.concatenate((actions, direction), axis=1))
 
     def step(self, phase_rate=None):
         if self.geometry_actions:
@@ -110,6 +124,7 @@ class AllGaitsCPG(CPG):
                 self.theta_dot / (2 * np.pi * self.cfg.frequency_range[1]),
                 *((self._normalized(self.height, self.cfg.height_range),
                    self._normalized(self.clearance, self.cfg.clearance_range)) if self.observe_geometry else ()),
+                *((np.sin(self.phi), np.cos(self.phi), self.psi / (2 * np.pi * 1.5)) if self.observe_direction else ()),
             ),
             axis=1,
         )

@@ -47,6 +47,8 @@ class DecisionBuffer:
         keys = ["obs", "critic", "action", "logp", "value", "advantage", "return"]
         if "slow_due" in rows[0]:
             keys.extend(["slow_obs", "slow_action", "slow_due"])
+        if "window" in rows[0]:
+            keys.append("window")
         for key in keys:
             values = [row[key] for row in rows]
             result[key] = torch.as_tensor(np.stack(values), dtype=torch.float32, device=device)

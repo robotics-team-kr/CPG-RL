@@ -12,7 +12,12 @@ import torch
 from rsl_rl.models import MLPModel
 
 from legged_gym.envs.mini_cheetah.allgaits import MiniCheetahAllGaits
-from legged_gym.envs.mini_cheetah.config import MiniCheetahAllGaitsCfg, MiniCheetahAllGaitsPPO
+from legged_gym.envs.mini_cheetah.config import (
+    MiniCheetahAllGaitsCfg,
+    MiniCheetahAllGaitsPPO,
+    MiniCheetahAllGaitsPsiCfg,
+    MiniCheetahAllGaitsPsiPhiCfg,
+)
 from legged_gym.scripts.play import pose_yaw, summarize_evaluation, turning_evaluation_commands
 from legged_gym.utils.agent_factory import policy_contract, runner_config
 from legged_gym.utils.coop_io import load_base
@@ -38,6 +43,36 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(b["runner"].pop("run_name"), "anything")
         self.assertEqual(a, b)
         self.assertNotIn("baseline_profile", a)
+
+    def test_psi_phi_observation(self):
+        cfg = MiniCheetahAllGaitsPsiPhiCfg()
+        cfg.env.num_envs = 2
+        cfg.seed = 123
+        cfg.gait.name = "trot"
+        env = MiniCheetahAllGaits(cfg)
+        try:
+            self.assertEqual((env.num_obs, env.num_actions), (84, 12))
+            action = np.zeros((2, 12))
+            action[:, 8:12] = 0.5
+            env.step(action)
+            self.assertTrue(np.all(np.abs(env.cpg.phi) > 0))
+        finally:
+            env.close()
+
+    def test_psi_base_action_and_observation(self):
+        cfg = MiniCheetahAllGaitsPsiCfg()
+        cfg.env.num_envs = 2
+        cfg.seed = 123
+        cfg.gait.name = "trot"
+        env = MiniCheetahAllGaits(cfg)
+        try:
+            self.assertEqual((env.num_obs, env.num_actions), (72, 12))
+            action = np.zeros((2, 12))
+            action[:, 8:12] = 0.5
+            env.step(action)
+            self.assertTrue(np.all(np.abs(env.cpg.psi) > 0))
+        finally:
+            env.close()
 
     def test_restore_old_snapshot_does_not_enable_turning(self):
         env, train = MiniCheetahAllGaitsCfg(), MiniCheetahAllGaitsPPO()

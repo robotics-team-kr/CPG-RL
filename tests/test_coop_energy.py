@@ -77,8 +77,8 @@ class CoopEnergyTests(unittest.TestCase):
             runner.env.close()
 
     def test_reward_decomposition_weighted_and_constrained(self):
-        for objective in ("weighted", "energy_constrained"):
-            runner = self.runner(objective=objective, intervention_weight=0.0)
+        for objective, weight in (("weighted", 0.003), ("weighted", 0.5), ("energy_constrained", 0.003)):
+            runner = self.runner(objective=objective, intervention_weight=0.0, energy_weight=weight)
             env = runner.env
             try:
                 env.lagrange = 3.0
@@ -86,7 +86,7 @@ class CoopEnergyTests(unittest.TestCase):
                 self.assertFalse(done.any())
                 task, energy = info["task_reward"], info["energy_cost"]
                 self.assertTrue((energy > 0).all())
-                expected = (task - 0.003 * energy if objective == "weighted"
+                expected = (task - weight * energy if objective == "weighted"
                             else (3.0 * task - energy) / 4.0)
                 np.testing.assert_allclose(reward.numpy(), expected, rtol=1e-5, atol=1e-7)
             finally:
@@ -213,12 +213,54 @@ class CoopEnergyTests(unittest.TestCase):
         finally:
             env.close()
 
+    def test_direction_enabled_shapes_and_psi(self):
+        runner = self.runner(direction_enabled=True, **GEOMETRY)
+        env = runner.env
+        try:
+            self.assertEqual(env.slow_action_dim, 14)
+            self.assertEqual(runner.agents["slow"].actor[-1].out_features, 14)
+            obs = env.observations_coop()
+            self.assertEqual({k: v.shape[1] for k, v in obs.items()},
+                             {"base": 68, "slow": 108, "reflex": 127, "critic": 153})
+            np.testing.assert_allclose(env.cpg.psi, 0)
+            raw = np.zeros((2, 14))
+            raw[:, 10:14] = 1.0
+            env.set_slow(raw, [0, 1])
+            env.step_coop(np.zeros((2, 8)))
+            self.assertTrue(np.all(np.abs(env.cpg.psi) > 0))
+        finally:
+            env.close()
+
+    def test_direction_enabled_without_slow_geometry(self):
+        runner = self.runner(direction_enabled=True, fixed_geometry=True)
+        try:
+            self.assertEqual(runner.env.slow_action_dim, 12)
+            obs = runner.env.observations_coop()
+            self.assertEqual({k: v.shape[1] for k, v in obs.items()},
+                             {"base": 68, "slow": 106, "reflex": 125, "critic": 151})
+        finally:
+            runner.env.close()
+
+    def test_monolithic_with_geometry_actions(self):
+        for direction, obs_dim, actions in ((False, 227, 30), (True, 235, 34)):
+            runner = self.runner(stage="monolithic", direction_enabled=direction, **GEOMETRY)
+            try:
+                self.assertEqual(runner.env.slow_action_dim, 10 + 4 * direction)
+                self.assertEqual(runner.shared.norm.mean.shape[0], obs_dim)
+                self.assertEqual(runner.shared.log_std.numel(), actions)
+                self.assertEqual(runner.train_roles, {"reflex"})
+                buffers, _, _ = runner.collect()
+                self.assertIn("reflex", buffers)
+            finally:
+                runner.env.close()
+
     def test_invalid_settings(self):
         for bad in (dict(slow_geometry=True), dict(objective="energy"), dict(task_margin=0.0),
                     dict(**GEOMETRY, cpg_clearance_floor=0.06), dict(lagrange_init=30.0),
                     dict(push_force_range=(100.0, 80.0)), dict(push_start_range=(-1.0, 1.0)),
                     dict(push_force=(0.0, 0.0, 0.0), push_force_range=(80.0, 100.0)),
-                    dict(push_random_sign=True), dict(push_direction_random=True)):
+                    dict(push_random_sign=True), dict(push_direction_random=True),
+                    dict(direction_scale=1.5), dict(direction_scale=-0.1)):
             with self.assertRaises(ValueError):
                 CoopSettings(**bad).validate()
 

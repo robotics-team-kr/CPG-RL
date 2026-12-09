@@ -52,6 +52,9 @@ def evaluate(models, scenarios, out, device="cpu", save_traces=False):
         for case in cases:
             # Shared scenarios define evaluation physics/sensors for every method.
             options = asdict(CoopSettings())
+            if not architecture:
+                # The base restores its training cfg (randomized geometry); every learned stage uses nominal geometry.
+                options["fixed_geometry"] = True
             if architecture:
                 policy_fields = (
                     "residual_mode",
@@ -65,6 +68,8 @@ def evaluate(models, scenarios, out, device="cpu", save_traces=False):
                     "slow_scale",
                     "fixed_geometry",
                     "slow_geometry",
+                    "direction_enabled",
+                    "direction_scale",
                     "geometry_scale",
                     "height_limits",
                     "clearance_limits",
@@ -76,11 +81,23 @@ def evaluate(models, scenarios, out, device="cpu", save_traces=False):
                     "messages",
                     "slow_to_reflex",
                     "reflex_to_slow",
+                    "actor_contact",
+                    "actor_torque",
+                    "imu_accel",
+                    "reflex_phase",
+                    "critic_privileged",
+                    "encoder",
+                    "estimator",
+                    "slow_terrain",
+                    "slow_terrain_ahead",
+                    "slow_terrain_height",
+                    "estimated_events",
+                    "phase_feedback",
                 )
                 options.update({k: architecture["settings"][k] for k in policy_fields if k in architecture["settings"]})
             options.update(scenarios.get("settings", {}))
             fields = set(asdict(CoopSettings()))
-            unknown = set(case) - fields - {"id", "condition", "seed", "gait", "speed", "episode_seconds", "physics_dt"}
+            unknown = set(case) - fields - {"id", "condition", "seed", "gait", "speed", "yaw", "episode_seconds", "physics_dt"}
             if unknown:
                 raise ValueError(f"Unknown scenario fields: {unknown}")
             options.update({k: v for k, v in case.items() if k in fields})
@@ -97,6 +114,7 @@ def evaluate(models, scenarios, out, device="cpu", save_traces=False):
                 case.get("episode_seconds", 20),
                 case.get("speed", 0.4),
                 case.get("physics_dt"),
+                yaw=case.get("yaw", 0.0),
             )
             trace = []
             try:

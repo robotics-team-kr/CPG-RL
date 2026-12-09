@@ -36,6 +36,8 @@ from .mini_cheetah.config import (
     MiniCheetahAllGaitsGeometryActionCfg,
     MiniCheetahAllGaitsGeometryCfg,
     MiniCheetahAllGaitsPPO,
+    MiniCheetahAllGaitsPsiCfg,
+    MiniCheetahAllGaitsPsiPhiCfg,
     MiniCheetahCfg,
     MiniCheetahJointCfg,
     MiniCheetahJointPPO,
@@ -53,6 +55,12 @@ task_registry.register(
 )
 task_registry.register(
     "mini_cheetah_allgaits_geometry_action", MiniCheetahAllGaits, MiniCheetahAllGaitsGeometryActionCfg(), MiniCheetahAllGaitsPPO()
+)
+task_registry.register(
+    "mini_cheetah_allgaits_psi", MiniCheetahAllGaits, MiniCheetahAllGaitsPsiCfg(), MiniCheetahAllGaitsPPO()
+)
+task_registry.register(
+    "mini_cheetah_allgaits_psi_phi", MiniCheetahAllGaits, MiniCheetahAllGaitsPsiPhiCfg(), MiniCheetahAllGaitsPPO()
 )
 
 task_registry.register("mini_cheetah_coop_allgaits", MiniCheetahCoopAllGaits, MiniCheetahCoopCfg(), MiniCheetahAllGaitsPPO())

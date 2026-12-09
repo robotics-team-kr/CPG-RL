@@ -84,22 +84,27 @@ class Agent(nn.Module):
 class SharedActor(nn.Module):
     """One conditional network, evaluated only at each head's decision times.
 
-    Union input = S102 + R121; the final role bit selects the head. Conditioning
-    R on S makes the joint policy autoregressive while using a single trunk.
+    Union input = S + R; the final role bit selects the head. Conditioning R on S
+    makes the joint policy autoregressive while using a single trunk.
     """
 
-    def __init__(self, hidden=(336, 336)):
+    def __init__(self, slow_obs=102, reflex_obs=121, slow_actions=8, reflex_actions=20, hidden=(336, 336)):
         super().__init__()
-        self.norm = RunningNorm(223)
-        self.network = mlp(224, 28, hidden)
-        self.log_std = nn.Parameter(torch.full((28,), -1.0))
+        self.slow_actions = slow_actions
+        self.reflex_actions = reflex_actions
+        inputs = slow_obs + reflex_obs
+        outputs = slow_actions + reflex_actions
+        self.norm = RunningNorm(inputs)
+        self.network = mlp(inputs + 1, outputs, hidden)
+        self.log_std = nn.Parameter(torch.full((outputs,), -1.0))
         nn.init.zeros_(self.network[-1].weight)
         nn.init.zeros_(self.network[-1].bias)
         with torch.no_grad():
-            self.network[-1].bias[8:12] = -0.5
+            self.network[-1].bias[slow_actions:slow_actions + 4] = -0.5
 
     def distribution(self, obs, role):
         flag = torch.full((len(obs), 1), float(role == "reflex"), device=obs.device)
         out = self.network(torch.cat((self.norm(obs), flag), dim=-1))
-        sl = slice(0, 8) if role == "slow" else slice(8, 28)
+        sl = (slice(0, self.slow_actions) if role == "slow"
+              else slice(self.slow_actions, self.slow_actions + self.reflex_actions))
         return Normal(out[:, sl], self.log_std[sl].clamp(-5, 1).exp())

@@ -13,10 +13,16 @@ import torch
 from rsl_rl.models import MLPModel
 
 from legged_gym.algorithms.cooperative_ppo import CooperativePPO, PPOSettings
+from legged_gym.algorithms.history_encoder import StateEstimator
 from legged_gym.algorithms.multi_rate_rollout import duration_gae
 from legged_gym.envs.base.allgaits import GAIT_CONTACT_TIMES
 from legged_gym.envs.mini_cheetah.allgaits import MiniCheetahAllGaits
-from legged_gym.envs.mini_cheetah.config import MiniCheetahAllGaitsCfg, MiniCheetahAllGaitsPPO
+from legged_gym.envs.mini_cheetah.config import (
+    MiniCheetahAllGaitsCfg,
+    MiniCheetahAllGaitsPPO,
+    MiniCheetahAllGaitsPsiCfg,
+    MiniCheetahAllGaitsPsiPhiCfg,
+)
 from legged_gym.envs.mini_cheetah.coop_allgaits import MiniCheetahCoopAllGaits
 from legged_gym.envs.mini_cheetah.coop_config import CoopSettings
 from legged_gym.scripts.analyze_coop import paired_bootstrap
@@ -70,6 +76,64 @@ def fixture_base(directory):
         env.close()
 
 
+def fixture_psi_base(directory):
+    cfg, train = MiniCheetahAllGaitsPsiCfg(), MiniCheetahAllGaitsPPO()
+    cfg.env.num_envs, cfg.seed, cfg.gait.name = 2, 123, "trot"
+    train.policy.actor_hidden_dims = [32, 32]
+    env = MiniCheetahAllGaits(cfg)
+    try:
+        actor_cfg = runner_config(train)["actor"].copy()
+        actor_cfg.pop("class_name")
+        actor = MLPModel(env.get_observations(), {"actor": ["policy"]}, "actor", 12, **actor_cfg)
+        contract = policy_contract(env)
+        path = Path(directory) / "model.pt"
+        torch.save(
+            {
+                "actor_state_dict": actor.state_dict(),
+                "infos": {"legged_gym": {"contract": contract}},
+                "iter": 0,
+                "untrained_test_fixture": True,
+            },
+            path,
+        )
+        (path.parent / "run_config.json").write_text(
+            json.dumps(
+                {
+                    "task": "mini_cheetah_allgaits_psi",
+                    "env": class_to_dict(env.cfg),
+                    "train": class_to_dict(train),
+                    "contract": contract,
+                }
+            )
+        )
+        return path
+    finally:
+        env.close()
+
+
+def fixture_psi_phi_base(directory):
+    cfg, train = MiniCheetahAllGaitsPsiPhiCfg(), MiniCheetahAllGaitsPPO()
+    cfg.env.num_envs, cfg.seed, cfg.gait.name = 2, 123, "trot"
+    train.policy.actor_hidden_dims = [32, 32]
+    env = MiniCheetahAllGaits(cfg)
+    try:
+        actor_cfg = runner_config(train)["actor"].copy()
+        actor_cfg.pop("class_name")
+        actor = MLPModel(env.get_observations(), {"actor": ["policy"]}, "actor", 12, **actor_cfg)
+        contract = policy_contract(env)
+        path = Path(directory) / "model.pt"
+        torch.save({"actor_state_dict": actor.state_dict(), "infos": {"legged_gym": {"contract": contract}}, "iter": 0}, path)
+        (path.parent / "run_config.json").write_text(json.dumps({
+            "task": "mini_cheetah_allgaits_psi_phi",
+            "env": class_to_dict(env.cfg),
+            "train": class_to_dict(train),
+            "contract": contract,
+        }))
+        return path
+    finally:
+        env.close()
+
+
 class CooperativeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -108,6 +172,50 @@ class CooperativeTests(unittest.TestCase):
         finally:
             old.close()
             new.close()
+
+    def test_psi_phi_base_coop_contract(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = fixture_psi_phi_base(directory)
+            frozen, cfg, audit = load_base(str(path), 2)
+            self.assertEqual((cfg.env.num_actions, getattr(cfg.cpg, "observe_direction")), (12, True))
+            env = MiniCheetahCoopAllGaits(
+                cfg,
+                stage_settings(
+                    CoopSettings(slow_geometry=True, fixed_geometry=True, fixed_start=True, gait_names=["trot"]),
+                    "base",
+                ),
+            )
+            try:
+                obs = env.observations_coop()
+                self.assertEqual({k: v.shape[1] for k, v in obs.items()},
+                                 {"base": 84, "slow": 120, "reflex": 139, "critic": 165})
+                env.step_coop(np.zeros((2, 12)))
+                self.assertEqual(env.cpg.psi.shape, (2, 4))
+            finally:
+                env.close()
+
+    def test_psi_base_coop_contract(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = fixture_psi_base(directory)
+            frozen, cfg, audit = load_base(str(path), 2)
+            self.assertEqual((cfg.env.num_actions, getattr(cfg.cpg, "direction_action")), (12, True))
+            env = MiniCheetahCoopAllGaits(
+                cfg,
+                stage_settings(
+                    CoopSettings(slow_geometry=True, fixed_geometry=True, fixed_start=True, gait_names=["trot"]),
+                    "base",
+                ),
+            )
+            try:
+                obs = env.observations_coop()
+                self.assertEqual({k: v.shape[1] for k, v in obs.items()},
+                                 {"base": 72, "slow": 108, "reflex": 127, "critic": 153})
+                env.step_coop(np.zeros((2, 12)))
+                self.assertEqual(env.cpg.psi.shape, (2, 4))
+            finally:
+                env.close()
+            with self.assertRaises(ValueError):
+                MiniCheetahCoopAllGaits(cfg, stage_settings(CoopSettings(direction_enabled=True), "base"))
 
     def test_all_gaits_and_shapes(self):
         for gait in GAIT_CONTACT_TIMES:
@@ -263,6 +371,283 @@ class CooperativeTests(unittest.TestCase):
                 if b:
                     b.env.close()
 
+    def test_blind_actors_get_no_contact_but_critic_does(self):
+        settings = dict(fixed_start=True, gait_names=["trot"])
+        env = MiniCheetahCoopAllGaits(config(2), CoopSettings(**settings, actor_contact=False, actor_torque=True, reflex_phase=True))
+        ref = MiniCheetahCoopAllGaits(config(2), CoopSettings(**settings))
+        try:
+            for e in (env, ref):
+                for _ in range(40):
+                    e.step_coop(np.zeros((2, 8)))
+            obs, ref_obs = env.observations_coop(), ref.observations_coop()
+            base, slow = obs["base"].shape[1], env.slow_action_dim
+            self.assertTrue(ref_obs["reflex"][:, base + slow : base + slow + 16].abs().sum() > 0)  # oracle contact exists
+            self.assertEqual(obs["reflex"][:, base + slow : base + slow + 16].abs().sum().item(), 0)
+            self.assertEqual(obs["slow"][:, base + 9 : base + 17].abs().sum().item(), 0)
+            self.assertEqual(obs["reflex"].shape[1], ref_obs["reflex"].shape[1] + 12 + 8)
+            self.assertEqual(obs["slow"].shape[1], ref_obs["slow"].shape[1] + 12)
+            torque = obs["slow"][:, -12:].numpy()
+            np.testing.assert_allclose(torque, env.sim.actuator_force / env.torque_limit, rtol=1e-5, atol=1e-6)
+            self.assertEqual(obs["critic"].shape, ref_obs["critic"].shape)  # privileged contact stays in the critic
+        finally:
+            env.close()
+            ref.close()
+
+    def test_privileged_critic_sees_step_and_rough_fraction_varies(self):
+        env = MiniCheetahCoopAllGaits(config(2), CoopSettings(
+            fixed_start=True, terrain="raised", terrain_seed=5100, terrain_height=0.03, critic_privileged=True))
+        plain = MiniCheetahCoopAllGaits(config(2), CoopSettings(fixed_start=True, terrain="raised", terrain_seed=5100))
+        try:
+            heights = env.ground_height(np.linspace(0, 5, 101)[None].repeat(2, 0))
+            np.testing.assert_allclose(np.unique(np.round(heights, 6)), [0, 0.03])
+            self.assertEqual(env.critic_observation().shape[1], plain.critic_observation().shape[1] + 20)
+            self.assertEqual(env.observations_coop()["reflex"].shape, plain.observations_coop()["reflex"].shape)
+        finally:
+            env.close()
+            plain.close()
+        env = MiniCheetahCoopAllGaits(config(64), CoopSettings(
+            fixed_start=True, terrain="irregular", randomize_terrain=True,
+            terrain_height_range=(.02, .03), rough_tile_fraction_range=(.1, 1.)))
+        try:
+            tops = (env.sim.batch.expand("geom_pos") + env.sim.batch.expand("geom_size"))[:, env._course_ids, 2]
+            rough = (np.abs(tops) > 1e-12).mean(axis=1)
+            self.assertLess(rough.min(), .3)
+            self.assertGreater(rough.max(), .8)
+        finally:
+            env.close()
+
+    def test_evaluation_restores_observation_settings_from_checkpoint(self):
+        from legged_gym.scripts.eval_coop import evaluate
+
+        flags = dict(actor_contact=False, actor_torque=True, reflex_phase=True, critic_privileged=True)
+        runner = self.runner(settings=CoopSettings(fixed_start=True, gait_names=["trot"], **flags))
+        path = Path(self.directory.name) / "blind.pt"
+        try:
+            runner.save(path)
+        finally:
+            runner.env.close()
+        scenarios = {"split": "smoke", "scenarios": [
+            {"id": "a", "seed": 1, "gait": "trot", "speed": 0.4, "terrain": "flat", "episode_seconds": 0.1}]}
+        models = {"base_checkpoint": str(self.base_path), "models": [{"name": "m", "checkpoint": str(path)}]}
+        with contextlib.redirect_stdout(io.StringIO()):
+            rows = evaluate(models, scenarios, Path(self.directory.name) / "eval_blind")
+        self.assertEqual(len(rows), 1)
+
+    def fixed_estimator(self, name):
+        """Estimator that always reports forward velocity 0.7 and contact on feet 0 and 2."""
+        model = StateEstimator(45)
+        with torch.no_grad():
+            model.net[-1].weight.zero_()
+            model.net[-1].bias.copy_(torch.tensor([0.7, 0, 0, 5, -5, 5, -5]))
+        path = Path(self.directory.name) / name
+        torch.save(dict(frame_dim=45, model=model.state_dict()), path)
+        return str(path)
+
+    def test_estimated_sensing_replaces_true_velocity_and_contact_in_every_actor(self):
+        runner = self.runner(settings=CoopSettings(
+            fixed_start=True, gait_names=["trot"], actor_contact=False, estimator=self.fixed_estimator("est.pt")))
+        try:
+            for _ in range(20):
+                runner.act_step(deterministic=False)
+            env, obs = runner.env, runner.observe()
+            frame = env.proprio_frame()
+            self.assertEqual(frame.shape[1], 45)
+            np.testing.assert_allclose(frame[:, 3:6], env.base_ang_vel, atol=1e-6)  # IMU, not linear velocity
+            np.testing.assert_array_equal(env.window()[:, -1], frame)  # the newest window frame is the current one
+            for key in ("base", "slow", "reflex"):
+                np.testing.assert_allclose(obs[key][:, 3:6].numpy(), [[0.7, 0, 0]] * 2, atol=1e-6)
+                np.testing.assert_array_equal(obs[key][:, 12:16].numpy(), [[1, 0, 1, 0]] * 2)
+            np.testing.assert_allclose(obs["reflex"][:, -4:].numpy(), torch.sigmoid(torch.tensor([[5., -5, 5, -5]] * 2)), atol=1e-6)
+            self.assertFalse(np.allclose(env.obs_buf["policy"][:, 3:6].numpy(), 0.7))  # the true value still differs
+        finally:
+            runner.env.close()
+
+    def test_estimated_events_come_from_the_estimator_and_reach_the_actors(self):
+        flags = dict(fixed_start=True, gait_names=["trot"], actor_contact=False, estimator=self.fixed_estimator("est_ev.pt"))
+        with self.assertRaises(ValueError):
+            CoopSettings(fixed_start=True, estimated_events=True).validate()
+        runner = self.runner(settings=CoopSettings(**flags, estimated_events=True))
+        blind = self.runner(settings=CoopSettings(**flags))
+        try:
+            for r in (runner, blind):
+                for _ in range(40):
+                    r.act_step(deterministic=False)
+            np.testing.assert_array_equal(runner.env.estimated_contact, [[1, 0, 1, 0]] * 2)
+            np.testing.assert_array_equal(runner.env.events.contact, [[1, 0, 1, 0]] * 2)  # debounced estimate, not the simulator
+            obs, base, slow = runner.observe(), runner.env.observations_coop()["base"].shape[1], runner.env.slow_action_dim
+            features = obs["reflex"][:, base + slow : base + slow + 16]
+            np.testing.assert_allclose(features[:, :4].numpy(), runner.env.events.early - runner.env.events.late)
+            self.assertEqual(blind.observe()["reflex"][:, base + slow : base + slow + 16].abs().sum().item(), 0)
+        finally:
+            runner.env.close()
+            blind.env.close()
+
+    def test_contact_phase_feedback_follows_the_local_rule(self):
+        env = MiniCheetahCoopAllGaits(config(2), CoopSettings(fixed_start=True, gait_names=["trot"], phase_feedback=2.0))
+        try:
+            self.assertIsNone(MiniCheetahCoopAllGaits._phase_feedback(type("E", (), {"settings": CoopSettings()})()))
+            env.cpg.theta[:] = [[0.75 * np.pi, 1.75 * np.pi, 1.25 * np.pi, 0.25 * np.pi]] * 2
+            env.sensor_contact[:] = [[1, 1, 0, 0]] * 2
+            rate = env._phase_feedback()[0]
+            self.assertGreater(rate[0], 0)  # loaded late swing: hurry into stance
+            self.assertLess(rate[1], 0)  # loaded late stance: hold support
+            self.assertLess(rate[2], 0)  # unloaded early stance: wait, foot keeps searching down
+            self.assertEqual(rate[3], 0)  # unloaded swing: nominal
+            np.testing.assert_allclose(np.abs(rate[:3]), 2.0 * np.sqrt(0.5), atol=1e-12)
+            theta = env.cpg.theta.copy()
+            env.step_coop(np.zeros((2, env.num_actions)))
+            self.assertFalse(np.allclose(env.cpg.theta, theta))
+        finally:
+            env.close()
+
+    def test_accelerometer_reads_gravity_at_rest_and_the_push(self):
+        env = MiniCheetahCoopAllGaits(config(2), CoopSettings(fixed_start=True, gait_names=["trot"], imu_accel=True, actor_torque=True))
+        ref = MiniCheetahCoopAllGaits(config(2), CoopSettings(fixed_start=True, gait_names=["trot"], actor_torque=True))
+        try:
+            np.testing.assert_allclose(env.accel, -env.projected_gravity, atol=1e-9)  # reset: specific force = -g only
+            obs, ref_obs = env.observations_coop(), ref.observations_coop()
+            self.assertEqual(obs["slow"].shape[1], ref_obs["slow"].shape[1] + 3)
+            self.assertEqual(obs["reflex"].shape[1], ref_obs["reflex"].shape[1] + 3)
+            self.assertEqual(env.proprio_frame().shape[1], 48)
+            velocity = env.base_lin_vel_w.copy()
+            env.step_coop(np.zeros((2, env.num_actions)))
+            world = (env.base_lin_vel_w - velocity) / env.dt + [0, 0, 9.81]
+            from legged_gym.envs.base.legged_robot import rotate_inverse
+            np.testing.assert_allclose(env.accel, rotate_inverse(env.base_quat, world) / 9.81, atol=1e-9)
+            np.testing.assert_allclose(env.observations_coop()["reflex"][:, -3:].numpy(), env.accel, atol=1e-6)
+        finally:
+            env.close()
+            ref.close()
+
+    def encoder_runner(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            base, cfg, audit = load_base(self.base_path, 2)
+        cfg.env.episode_length_s = 0.6
+        settings = CoopSettings(fixed_start=True, gait_names=["trot"], actor_contact=False, encoder=True,
+                                estimator=self.fixed_estimator("est_enc.pt"))
+        params = PPOSettings(rollout_steps=50, hidden=(32, 32), epochs=2, minibatches=2, encoder_latent=8,
+                             representation_steps=3, representation_batch=16)
+        return CooperativePPO(MiniCheetahCoopAllGaits(cfg, settings), base, audit, params)
+
+    def test_encoder_prediction_error_is_causal_and_resets_with_the_episode(self):
+        runner = self.encoder_runner()
+        try:
+            env = runner.env
+            for _ in range(15):
+                runner.act_step(deterministic=False)
+            commanded = np.concatenate((env.slow, env.foot_target.reshape(2, -1), env.actions), axis=1)
+            np.testing.assert_array_equal(env.efference, commanded)  # the command that produced the current frame
+            obs = runner.observe()
+            history, efference = env.history.copy(), env.efference.copy()
+            # Observing again, or changing the command for the next step, cannot change what the Reflex sees now.
+            env.set_reflex(np.ones((2, env.reflex_action_dim)), np.arange(2))
+            np.testing.assert_array_equal(runner.observe()["reflex"][:, -45 - 1:], obs["reflex"][:, -45 - 1:])
+            np.testing.assert_array_equal(env.history, history)
+            np.testing.assert_array_equal(env.efference, efference)
+            env.reset_idx([0])
+            env.compute_observations()
+            obs = runner.observe()
+            self.assertEqual(env.history_age[0], 0)
+            np.testing.assert_array_equal(env.history[0], np.repeat(env.proprio_frame()[:1], len(env.history[0]), 0))
+            self.assertEqual(obs["reflex"][0, -45 - 1:].abs().sum().item(), 0)  # no previous frame: error and flag zero
+            self.assertEqual(obs["reflex"][1, -1].item(), 1)
+        finally:
+            runner.env.close()
+
+    def test_encoder_trains_from_critic_and_spr_and_resumes_exactly(self):
+        a, b = self.encoder_runner(), None
+        try:
+            obs = a.observe()
+            self.assertEqual(obs["slow"].shape[1] - a.env.observations_coop()["slow"].shape[1], 8)
+            self.assertEqual(obs["critic"].shape[1] - a.env.observations_coop()["critic"].shape[1], 8)
+            encoder = deepcopy(a.encoder.enc.state_dict())
+            buffers, _, _ = a.collect()
+            stats = a.update(buffers)
+            self.assertTrue(np.isfinite(stats["spr_loss"]))
+            self.assertTrue(any((encoder[k] != v).any() for k, v in a.encoder.enc.state_dict().items()))
+            path = Path(self.directory.name) / "encoder.pt"
+            a.save(path)
+            buffers, _, _ = a.collect()
+            expected = a.update(buffers)
+            b = self.encoder_runner()
+            b.load(path)
+            buffers, _, _ = b.collect()
+            self.assertEqual(expected, b.update(buffers))
+            self.assertEqual(module_hash(a.encoder), module_hash(b.encoder))
+            np.testing.assert_array_equal(a.env.history, b.env.history)
+        finally:
+            a.env.close()
+            if b:
+                b.env.close()
+
+    def test_critic_loss_reaches_encoder_but_actor_inputs_are_detached(self):
+        runner = self.encoder_runner()
+        try:
+            buffers, _, _ = runner.collect()
+            data = buffers["slow"].tensors(runner.device)
+            batch = torch.arange(len(data["obs"]))
+            runner.encoder.zero_grad()
+            runner.agents["slow"].value(runner.critic_input(data, batch)).sum().backward()
+            self.assertGreater(sum(p.grad.abs().sum() for p in runner.encoder.enc.parameters()), 0)
+            self.assertFalse(data["obs"].requires_grad)
+        finally:
+            runner.env.close()
+
+    def test_slow_terrain_diagnostic_reaches_only_the_slow_actor(self):
+        settings = dict(fixed_start=True, terrain="raised", terrain_seed=5100, terrain_height=0.03)
+        env = MiniCheetahCoopAllGaits(config(2), CoopSettings(**settings, slow_terrain=True))
+        ref = MiniCheetahCoopAllGaits(config(2), CoopSettings(**settings))
+        try:
+            obs, ref_obs = env.observations_coop(), ref.observations_coop()
+            self.assertEqual(obs["slow"].shape[1], ref_obs["slow"].shape[1] + 13)
+            self.assertEqual(obs["reflex"].shape, ref_obs["reflex"].shape)
+            foot_x = env.feet_pos[:, :, 0]
+            np.testing.assert_allclose(obs["slow"][:, -13:-9].numpy(), env.ground_height(foot_x) / 0.05, atol=1e-6)
+            np.testing.assert_allclose(obs["slow"][:, -1].numpy(), 0.6, atol=1e-6)  # 0.03 m / 0.05
+        finally:
+            env.close()
+            ref.close()
+        under = MiniCheetahCoopAllGaits(config(2), CoopSettings(**settings, slow_terrain=True, slow_terrain_ahead=False))
+        try:
+            obs = under.observations_coop()
+            self.assertEqual(obs["slow"].shape[1], ref_obs["slow"].shape[1] + 5)
+            np.testing.assert_allclose(obs["slow"][:, -5:-1].numpy(), under.ground_height(under.feet_pos[:, :, 0]) / 0.05, atol=1e-6)
+        finally:
+            under.close()
+        legs = MiniCheetahCoopAllGaits(config(2), CoopSettings(
+            **settings, slow_terrain=True, slow_terrain_ahead=False, slow_terrain_height=False))
+        try:
+            obs = legs.observations_coop()
+            self.assertEqual(obs["slow"].shape[1], ref_obs["slow"].shape[1] + 4)
+            np.testing.assert_allclose(obs["slow"][:, -4:].numpy(), legs.ground_height(legs.feet_pos[:, :, 0]) / 0.05, atol=1e-6)
+        finally:
+            legs.close()
+
+    def test_forward_speed_range_commands_never_turn(self):
+        runner = make_runner(self.base_path, CoopSettings(fixed_start=True, gait_names=["trot"]), PPOSettings(),
+                             "cooperative_spatial", 32, 1, "cpu", 20, (0.2, 0.8))
+        try:
+            runner.env._resample_commands(np.arange(32))
+            commands = runner.env.commands
+            self.assertTrue(np.all((commands[:, 0] >= 0.2) & (commands[:, 0] <= 0.8)))
+            self.assertGreater(np.ptp(commands[:, 0]), 0.2)
+            self.assertEqual(np.abs(commands[:, 1:]).max(), 0)
+        finally:
+            runner.env.close()
+
+    def test_sparse_rough_tiles_leave_flat_gaps(self):
+        env = MiniCheetahCoopAllGaits(config(16), CoopSettings(
+            fixed_start=True, terrain="irregular", randomize_terrain=True,
+            terrain_height_range=(.02, .03), rough_tile_fraction=.3,
+        ))
+        try:
+            tops = (env.sim.batch.expand("geom_pos") + env.sim.batch.expand("geom_size"))[:, env._course_ids, 2]
+            flat = np.isclose(tops, 0, atol=1e-12).mean()
+            self.assertGreater(flat, .55)
+            self.assertLess(flat, .85)
+        finally:
+            env.close()
+
     def test_terrain_mixture_and_serialized_rng(self):
         env = MiniCheetahCoopAllGaits(config(64), CoopSettings(
             fixed_start=True, terrain="irregular", randomize_terrain=True,
@@ -307,6 +692,19 @@ class CooperativeTests(unittest.TestCase):
             self.assertGreater(row["max_lateral_deviation_m"], 4.5)
             self.assertAlmostEqual(row["first_course_exit_time"], env.dt)
             self.assertEqual(env.max_lateral_deviation[0], 0)
+            self.assertFalse(info["time_outs"][0])  # leaving the course stays terminal
+        finally:
+            env.close()
+
+    def test_course_completion_bootstraps_like_timeout(self):
+        env = MiniCheetahCoopAllGaits(config(1), CoopSettings(fixed_start=True, terrain="irregular", terrain_height=0))
+        try:
+            env.sim.qpos[0, 0] = env.start_xy[0, 0] + env.settings.course_length + .1
+            env.sim.qvel[0] = 0
+            _, _, done, info = env.step_coop(np.zeros((1, 8)))
+            self.assertTrue(done[0])
+            self.assertTrue(info["episodes"][0]["completed"])
+            self.assertTrue(info["time_outs"][0])
         finally:
             env.close()
 

@@ -177,6 +177,23 @@ class MiniCheetahAllGaitsGeometryActionCfg(MiniCheetahAllGaitsGeometryCfg):
         geometry_tau = 0.05  # s; first-order filter on the commanded geometry
 
 
+class MiniCheetahAllGaitsPsiCfg(MiniCheetahAllGaitsCfg):
+    """AllGaits with the CPG-RL direction rate (psi) as a policy action."""
+
+    class env(MiniCheetahAllGaitsCfg.env):
+        num_actions = 12
+
+    class cpg(MiniCheetahAllGaitsCfg.cpg):
+        direction_action = True
+
+
+class MiniCheetahAllGaitsPsiPhiCfg(MiniCheetahAllGaitsPsiCfg):
+    """Psi task that also observes the direction state phi and direction rate psi."""
+
+    class cpg(MiniCheetahAllGaitsPsiCfg.cpg):
+        observe_direction = True
+
+
 class MiniCheetahAllGaitsPPO(MiniCheetahPPO):
     class algorithm(MiniCheetahPPO.algorithm):
         entropy_coef = 0.0

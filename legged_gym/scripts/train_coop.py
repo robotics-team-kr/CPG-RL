@@ -7,6 +7,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from legged_gym.algorithms.cooperative_ppo import CooperativePPO, PPOSettings
@@ -68,6 +69,7 @@ def make_runner(
     speed=None,
     physics_dt=None,
     num_threads=None,
+    yaw=0.0,
 ):
     set_seed(seed)
     base, cfg, audit = load_base(base_path, num_envs, device)
@@ -81,12 +83,15 @@ def make_runner(
     cfg.gait.resampling_time = episode_seconds + 1  # primary experiments use a fixed gait per episode
     cfg.domain_rand.push_robots = False  # new path uses explicitly scheduled force pushes
     if speed is not None:
-        # Explicit course commands override the frozen base's training sampler.
+        # Explicit course commands override the frozen base's training sampler; a (lo, hi) speed resamples forward speed only.
+        lo, hi = (speed, speed) if np.isscalar(speed) else speed
         cfg.commands.turning_mixture = False
         cfg.commands.heading_command = False
         cfg.commands.standing_fraction = 0.0
-        cfg.commands.ranges = [[speed, speed], [0, 0], [0, 0]]
+        cfg.commands.ranges = [[lo, hi], [0, 0], [yaw, yaw]]
         cfg.commands.limit_ranges = cfg.commands.ranges
+    elif yaw:
+        raise ValueError("A yaw command needs an explicit speed")
     if physics_dt is not None:
         decimation = round(0.01 / physics_dt)
         if abs(physics_dt * decimation - 0.01) > 1e-10:
@@ -110,7 +115,9 @@ def main():
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--rollout-steps", type=int)
     parser.add_argument("--episode-seconds", type=float, default=20)
-    parser.add_argument("--speed", type=float)
+    speed_group = parser.add_mutually_exclusive_group()
+    speed_group.add_argument("--speed", type=float)
+    speed_group.add_argument("--speed-range", type=float, nargs=2, metavar=("LO", "HI"), help="forward-only commands, yaw 0")
     parser.add_argument("--physics-dt", type=float)
     parser.add_argument("--terrain", choices=["flat", "raised", "lowered", "irregular", "friction"])
     parser.add_argument("--terrain-seed", type=int)
@@ -160,7 +167,7 @@ def main():
         args.seed,
         resolve_rl_device(args.device),
         args.episode_seconds,
-        args.speed,
+        args.speed if args.speed_range is None else tuple(args.speed_range),
         args.physics_dt,
         args.num_threads,
     )
@@ -207,7 +214,7 @@ def main():
                 {
                     "version": 2,
                     "base": 68,
-                    "critic": runner.env.observations_coop()["critic"].shape[1],
+                    "critic": runner.observe()["critic"].shape[1],
                     "residual_mode": settings.residual_mode,
                     "residual_action_dim": runner.env.reflex_action_dim,
                     "critic_filtered_residual": "joint radians" if settings.residual_mode == "joint" else "foot meters",
@@ -216,7 +223,7 @@ def main():
                     "slow_action_dim": runner.env.slow_action_dim,
                     "slow_action": "amplitude4, frequency4" + (", height1, clearance1" if settings.slow_geometry else ""),
                     "slow": {
-                        "dim": runner.env.observations_coop()["slow"].shape[1],
+                        "dim": runner.observe()["slow"].shape[1],
                         "fields": [
                             "base68",
                             "gait9",
@@ -228,7 +235,7 @@ def main():
                         ],
                     },
                     "reflex": {
-                        "dim": runner.env.observations_coop()["reflex"].shape[1],
+                        "dim": runner.observe()["reflex"].shape[1],
                         "fields": [
                             "base68",
                             f"current_slow{runner.env.slow_action_dim}",

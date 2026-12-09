@@ -10,7 +10,12 @@ import torch
 from rsl_rl.models import MLPModel
 
 from legged_gym.envs.mini_cheetah.allgaits import MiniCheetahAllGaits
-from legged_gym.envs.mini_cheetah.config import MiniCheetahAllGaitsCfg, MiniCheetahAllGaitsPPO
+from legged_gym.envs.mini_cheetah.config import (
+    MiniCheetahAllGaitsCfg,
+    MiniCheetahAllGaitsPPO,
+    MiniCheetahAllGaitsPsiCfg,
+    MiniCheetahAllGaitsPsiPhiCfg,
+)
 from legged_gym.utils.agent_factory import policy_contract, runner_config
 from legged_gym.utils.helpers import restore_run_config
 
@@ -53,11 +58,17 @@ def load_base(path, num_envs=1, device="cpu"):
     path = Path(path).resolve()
     config_path = path.parent / "run_config.json"
     snapshot = json.loads(config_path.read_text())
-    if snapshot.get("task") != "mini_cheetah_allgaits":
+    if snapshot.get("task") == "mini_cheetah_allgaits":
+        cfg = MiniCheetahAllGaitsCfg()
+    elif snapshot.get("task") == "mini_cheetah_allgaits_psi":
+        cfg = MiniCheetahAllGaitsPsiCfg()
+    elif snapshot.get("task") == "mini_cheetah_allgaits_psi_phi":
+        cfg = MiniCheetahAllGaitsPsiPhiCfg()
+    else:
         raise ValueError(
-            "A mini_cheetah_allgaits checkpoint and its run_config.json are required; CPG 84D is incompatible"
+            "A mini_cheetah_allgaits/psi checkpoint and run_config.json are required; CPG 84D is incompatible"
         )
-    cfg, train_cfg = MiniCheetahAllGaitsCfg(), MiniCheetahAllGaitsPPO()
+    train_cfg = MiniCheetahAllGaitsPPO()
     restore_run_config(cfg, train_cfg, snapshot)
     cfg.env.num_envs = num_envs
     data = torch.load(path, map_location="cpu", weights_only=False)
@@ -67,11 +78,11 @@ def load_base(path, num_envs=1, device="cpu"):
         stored = (data.get("infos") or {}).get("legged_gym", {}).get("contract")
         if stored != contract or snapshot.get("contract") != contract:
             raise ValueError("Base checkpoint/config/model contract mismatch")
-        if (env.num_obs, env.num_actions) != (68, 8):
-            raise ValueError("Expected full AllGaits observation/action dimensions 68/8")
+        if (env.num_obs, env.num_actions) not in ((68, 8), (72, 12), (84, 12)):
+            raise ValueError("Expected AllGaits observation/action dimensions 68/8, psi 72/12 or psi_phi 84/12")
         actor_cfg = runner_config(train_cfg)["actor"].copy()
         actor_cfg.pop("class_name")
-        actor = MLPModel(env.get_observations(), {"actor": ["policy"]}, "actor", 8, **actor_cfg)
+        actor = MLPModel(env.get_observations(), {"actor": ["policy"]}, "actor", env.num_actions, **actor_cfg)
         actor.load_state_dict(data["actor_state_dict"], strict=True)
         # Tensor-only exported module includes frozen normalizer buffers.
         frozen = actor.as_jit().to(device).eval()
