@@ -12,7 +12,7 @@ class LeggedRobotCfg(BaseConfig):
         num_actions = 0
 
     class sim:
-        dt = 0.001
+        dt = 0.002
         nthread = 4
         persistent = False
         iterations = 10
@@ -22,10 +22,30 @@ class LeggedRobotCfg(BaseConfig):
         ls_tolerance = 0.01
         ccd_iterations = 50
 
+    class terrain:
+        mesh_type = "plane"  # heightfield: one shared MuJoCo heightfield of curriculum tiles
+        seed = 42
+        terrain_length = 6.0
+        horizontal_scale = 0.1
+        border_size = 1.0
+        num_rows = 10  # difficulty levels; columns are terrain types
+        types = ["slope", "slope_down", "stairs", "stairs_down", "noise", "obstacles"]
+        max_init_terrain_level = 1
+        curriculum = True
+        platform_size = 2.0
+        max_slope = 0.4
+        max_step_height = 0.18
+        step_width = 0.3
+        max_noise_height = 0.06
+        max_obstacle_height = 0.15
+        max_pit_depth = 0.20
+        scan_offsets = []  # m ahead of each hip in the body-yaw frame; empty disables the elevation map
+        height_clip = 1.0
+        map_noise = 0.0  # per-sample uniform noise on the believed map
+        map_offset = 0.0  # per-episode uniform bias of the whole map
+
     class control:
-        decimation = 10
-        action_scale = 0.25
-        clip_actions = None
+        decimation = 5
         frictionloss = 0.0
         stiffness = {}
         damping = {}
@@ -33,68 +53,37 @@ class LeggedRobotCfg(BaseConfig):
         armature = {}
 
     class commands:
-        ranges = [[-1, 2], [-1, 1], [-1, 1]]
-        limit_ranges = [[-1, 2], [-1, 1], [-1, 1]]
-        initial_stage_ranges = [[-0.5, 1], [-0.5, 0.5], [-1, 1]]
-        expansion_step = 120000
-        resampling_time_range = [3, 8]
-        standing_fraction = 0.05
-        heading_command = True
-        heading_fraction = 1.0
-        heading_range = [-3.141592653589793, 3.141592653589793]
-        heading_stiffness = 0.5
-        curriculum = True
+        ranges = [[0.0, 1.0], [0.0, 0.0], [-0.5, 0.5]]
+        resampling_time_range = [5.0, 5.0]
 
     class noise:
-        add_noise = True
+        add_noise = False
         ang_vel = 0.2
         gravity = 0.05
         joint_pos = 0.01
         joint_vel = 1.5
 
     class domain_rand:
-        randomize_friction = True
+        randomize_friction = False
         friction_range = [0.3, 1.6]
-        randomize_com = True
+        randomize_com = False
         com_range = [-0.05, 0.05]
-        randomize_encoder_bias = True
+        randomize_encoder_bias = False
         encoder_bias_range = [-0.015, 0.015]
-        push_robots = True
+        push_robots = False
         push_interval_s = [5, 6]
         push_velocity_ranges = [[-0.5, 0.5], [-0.5, 0.5], [-0.4, 0.4], [-0.52, 0.52], [-0.52, 0.52], [-0.78, 0.78]]
 
     class rewards:
         soft_dof_pos_limit = 0.9
         contact_history_length = 4
-        gait_period = 0.6
-        command_threshold = 0.1
-        feet_clearance_target = 0.1
-        scales = {
-            "tracking_lin_vel": 1.0,
-            "tracking_ang_vel": 1.0,
-            "orientation": -1.0,
-            "pose": 1.0,
-            "body_ang_vel": -0.05,
-            "angular_momentum": -0.025,
-            "is_terminated": -200.0,
-            "dof_acc": -2.5e-07,
-            "dof_pos_limits": -10.0,
-            "action_rate": -0.05,
-            "foot_gait": 0.5,
-            "foot_clearance": -1.0,
-            "foot_slip": -0.25,
-            "soft_landing": -0.001,
-            "stand_still": -1.0,
-        }
-        gait_offsets = [0, 0.5]
-        gait_stance_fraction = 0.56
+        scales = {}
 
     class asset:
         file = ""
         root_body = ""
         mass_body = ""
         joint_names = []
-        feet = []
         foot_sites = []
 
     class init_state:
@@ -102,32 +91,12 @@ class LeggedRobotCfg(BaseConfig):
         default_joint_angles = {}
 
     class termination:
-        max_tilt = 1.2217304763960306
-        illegal_contact_threshold = None
+        max_tilt = 1.05
+        illegal_contact_threshold = 1.0
 
 
 class LeggedRobotCfgPPO(BaseConfig):
     seed = 42
-
-    class evaluation:
-        num_envs = 16
-        seeds = [0, 1, 2]
-        warmup_s = 2.0
-        duration_s = 5.0
-        settling_hold_s = 0.5
-        velocity_tolerance = [0.1, 0.1, 0.15]  # X/Y m/s, yaw rad/s; all axes must settle.
-        # Scenario: (warmup command, measured command), both in X/Y/yaw order.
-        commands = {
-            "stand": ([0, 0, 0], [0, 0, 0]),
-            "forward": ([0, 0, 0], [0.5, 0, 0]),
-            "backward": ([0, 0, 0], [-0.5, 0, 0]),
-            "left": ([0, 0, 0], [0, 0.3, 0]),
-            "right": ([0, 0, 0], [0, -0.3, 0]),
-            "turn_left": ([0, 0, 0], [0, 0, 0.5]),
-            "turn_right": ([0, 0, 0], [0, 0, -0.5]),
-            "combined": ([0, 0, 0], [0.5, 0.3, 0.5]),
-            "stop": ([0.5, 0, 0], [0, 0, 0]),
-        }
 
     class viewer:
         enabled = True
@@ -137,16 +106,13 @@ class LeggedRobotCfgPPO(BaseConfig):
         port = 8080
 
     class runner:
-        algorithm = "ppo"
         experiment_name = "locomotion"
-        max_iterations = 10001
+        max_iterations = 1500
         num_steps_per_env = 24
         run_name = ""
         save_interval = 100
 
     class policy:
-        action_distribution = "gaussian"
-        # CPG-RL Table I: three ELU layers, shared actor/critic architecture.
         activation = "elu"
         actor_hidden_dims = [512, 256, 128]
         critic_hidden_dims = [512, 256, 128]
@@ -156,7 +122,7 @@ class LeggedRobotCfgPPO(BaseConfig):
     class algorithm:
         clip_param = 0.2
         desired_kl = 0.01
-        entropy_coef = 0.01
+        entropy_coef = 0.0
         gamma = 0.99
         lam = 0.95
         learning_rate = 0.001

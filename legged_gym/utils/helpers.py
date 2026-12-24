@@ -38,14 +38,8 @@ def update_class_from_dict(obj, values, *, strict=True):
 
 
 def restore_run_config(env_cfg, train_cfg, snapshot):
-    """Restore saved settings, including checkpoints from before turning support."""
-    env_values, train_values = deepcopy(snapshot["env"]), deepcopy(snapshot["train"])
-    # Historical experiment labels never select behavior during restoration.
-    train_values.pop("baseline_profile", None)
-    if snapshot["task"] == "mini_cheetah_allgaits":
-        env_values["commands"].setdefault("turning_mixture", False)
-    update_class_from_dict(env_cfg, env_values)
-    update_class_from_dict(train_cfg, train_values)
+    update_class_from_dict(env_cfg, deepcopy(snapshot["env"]))
+    update_class_from_dict(train_cfg, deepcopy(snapshot["train"]))
 
 
 def set_seed(seed):
@@ -108,12 +102,9 @@ def get_load_path(root, load_run=-1, checkpoint=-1):
 
 
 def get_args(argv=None, *, playback=False):
-    parser = argparse.ArgumentParser(description="Mini Cheetah: CPU MuJoCo physics + PPO")
-    parser.add_argument(
-        "--task",
-        choices=["mini_cheetah_cpg", "mini_cheetah_joint", "mini_cheetah_allgaits", "mini_cheetah_allgaits_geometry", "mini_cheetah_allgaits_geometry_action", "mini_cheetah_allgaits_psi", "mini_cheetah_allgaits_psi_phi"],
-        default="mini_cheetah_cpg",
-    )
+    parser = argparse.ArgumentParser(description="Go2 CPG locomotion: CPU MuJoCo physics + PPO")
+    parser.add_argument("--task", choices=["go2_base", "go2_reflex"], default="go2_base")
+    parser.add_argument("--base_checkpoint", help="go2_reflex: frozen go2_base checkpoint (its curriculum continues)")
     parser.add_argument("--rl_device", "--rl-device", default="auto")
     parser.add_argument("--num_envs", "--num-envs", type=int)
     parser.add_argument("--num_threads", "--num-threads", type=int)
@@ -121,61 +112,28 @@ def get_args(argv=None, *, playback=False):
     parser.add_argument("--seed", type=int)
     parser.add_argument("--max_iterations", "--max-iterations", type=int)
     parser.add_argument("--learning_rate", type=float)
-    parser.add_argument("--observation", choices=["full", "medium"])
-    parser.add_argument("--coupling", type=float, help="Coupling weight: CPG default 0, AllGaits default 10")
-    parser.add_argument(
-        "--gait",
-        help="AllGaits only: random (resample every 3s), walk, amble, trot, pace, "
-        "bound, pronk, canter, transverse_gallop, rotary_gallop",
-    )
-    parser.add_argument("--randomize_geometry", action="store_true", default=None)
-    parser.add_argument("--clearance_range", type=float, nargs=2, metavar=("LO", "HI"),
-                        help="Swing-foot clearance in m: sampled per episode when geometry is randomized "
-                             "(AllGaits default 0.03 0.07), otherwise the midpoint is used (default 0.05)")
-    parser.add_argument("--asset", help="Robot MJCF under resources/robots (default: mini_cheetah/mini_cheetah_knee_inward.xml)")
     parser.add_argument("--experiment_name")
     parser.add_argument("--run_name")
-    parser.add_argument("--log_root", help="Training log directory (default: ./logs/<task>)")
+    parser.add_argument("--log_root", help="Training log directory (default: ./logs/<experiment>)")
+    parser.add_argument("--resume", action="store_true", help="Continue from the latest or selected checkpoint")
     if playback:
-        parser.add_argument("--resume", action="store_true")
+        parser.add_argument("--steps", type=int)
+        parser.add_argument("--velocity", type=float, nargs=3, metavar=("VX", "VY", "WZ"))
     else:
-        parser.add_argument("--resume", nargs="?", const=True, default=False, choices=["auto"],
-                            help="Resume a checkpoint; auto starts fresh if no checkpoint exists")
-        parser.add_argument("--run-id", "--run_id", help="Workspace run under runs/ (auto resumes only this ID)")
-        parser.add_argument("--chunk-size", "--chunk_size", type=int,
-                            help="PPO iterations per checkpoint notification (default: configured save interval)")
+        parser.add_argument("--viewer_host", help="Viser bind address (default: 127.0.0.1)")
+        parser.add_argument("--viewer_port", type=int, help="Viser port (default: 8080)")
+        parser.add_argument("--viewer_fps", type=float, help="Maximum display rate (default: 15)")
     parser.add_argument("--load_run", default="-1")
     parser.add_argument("--checkpoint", type=int, default=-1)
     parser.add_argument("--checkpoint_path", "--checkpoint-path")
     parser.add_argument("--headless", action="store_true", help="Disable the training web monitor or playback viewer")
-    if not playback:
-        parser.add_argument("--viewer_host", help="Viser bind address (default: 127.0.0.1)")
-        parser.add_argument("--viewer_port", type=int, help="Viser port (default: 8080)")
-        parser.add_argument("--viewer_fps", type=float, help="Maximum display rate (default: 15)")
-    if playback:
-        parser.add_argument("--steps", type=int)
-        parser.add_argument("--velocity", type=float, nargs=3, metavar=("VX", "VY", "WZ"))
-        parser.add_argument("--demo", choices=["stand", "trot"], help="Untrained controller; no checkpoint required")
-        parser.add_argument("--evaluate", action="store_true")
-        parser.add_argument("--eval_seeds", nargs="+", type=int)
-        parser.add_argument("--eval_output")
-        parser.add_argument("--eval_suite", choices=["straight", "turning"], default="straight")
     args = parser.parse_args(argv)
-    if args.gait is not None and not args.task.startswith("mini_cheetah_allgaits"):
-        parser.error("--gait requires --task mini_cheetah_allgaits")
-    if playback and args.eval_suite == "turning" and (not args.evaluate or not args.task.startswith("mini_cheetah_allgaits")):
-        parser.error("--eval_suite turning requires --evaluate --task mini_cheetah_allgaits")
     if not playback:
         if args.viewer_port is not None and not 1 <= args.viewer_port <= 65535:
             parser.error("viewer_port must be between 1 and 65535")
         if args.viewer_fps is not None and (not math.isfinite(args.viewer_fps) or args.viewer_fps <= 0):
             parser.error("viewer_fps must be finite and positive")
-    if not playback and args.run_id is not None:
-        if not args.run_id or Path(args.run_id).name != args.run_id or args.run_id in (".", ".."):
-            parser.error("--run-id must be a single directory name")
-        if args.resume == "auto" and (args.checkpoint_path or args.load_run != "-1" or args.checkpoint != -1):
-            parser.error("--resume auto with --run-id selects its own checkpoint")
-    for name in ("num_envs", "max_iterations", "torch_threads", "steps", "chunk_size"):
+    for name in ("num_envs", "max_iterations", "torch_threads", "steps"):
         value = getattr(args, name, None)
         if value is not None and value <= 0:
             parser.error(f"{name} must be positive")
@@ -183,21 +141,10 @@ def get_args(argv=None, *, playback=False):
         parser.error("num_threads must be nonnegative")
     if args.seed is not None and args.seed < 0:
         parser.error("seed must be nonnegative")
-    if args.coupling is not None and (not math.isfinite(args.coupling) or args.coupling < 0):
-        parser.error("coupling must be finite and nonnegative")
     if args.learning_rate is not None and (not math.isfinite(args.learning_rate) or args.learning_rate <= 0):
         parser.error("learning_rate must be finite and positive")
-    if playback:
-        if args.demo and (args.evaluate or args.checkpoint_path or args.resume):
-            parser.error("demo cannot be combined with a checkpoint, resume or evaluation")
-        if args.evaluate and args.velocity is not None:
-            parser.error("evaluate uses the configured command suite")
-        if args.velocity is not None and not all(math.isfinite(v) for v in args.velocity):
-            parser.error("velocity must be finite")
-        if not args.evaluate and (args.eval_seeds is not None or args.eval_output is not None):
-            parser.error("eval_seeds and eval_output require evaluate")
-        if args.evaluate and args.seed is not None and args.eval_seeds is not None:
-            parser.error("choose seed or eval_seeds")
+    if playback and args.velocity is not None and not all(math.isfinite(v) for v in args.velocity):
+        parser.error("velocity must be finite")
     try:
         args.rl_device = resolve_rl_device(args.rl_device)
     except (RuntimeError, ValueError) as error:
@@ -215,25 +162,8 @@ def update_cfg_from_args(env_cfg, train_cfg, args):
             env_cfg.env.num_envs = args.num_envs
         if args.num_threads is not None:
             env_cfg.sim.nthread = args.num_threads
-        if args.observation is not None:
-            env_cfg.env.observation = args.observation
-        if args.coupling is not None:
-            env_cfg.cpg.coupling_strength = args.coupling
-        if args.randomize_geometry is not None:
-            env_cfg.cpg.randomize_geometry = args.randomize_geometry
-        if getattr(args, "asset", None) is not None:
-            env_cfg.asset.file = args.asset
-        if getattr(args, "clearance_range", None) is not None:
-            lo, hi = args.clearance_range
-            if not 0 < lo <= hi <= 0.15:
-                raise ValueError("--clearance_range needs 0 < LO <= HI <= 0.15 m")
-            env_cfg.cpg.clearance_range, env_cfg.cpg.clearance = [lo, hi], (lo + hi) / 2
-        if getattr(args, "gait", None) is not None:
-            if args.gait != "random" and args.gait not in env_cfg.cpg.gait_contact_times:
-                raise ValueError(
-                    f"Unknown gait {args.gait!r}; choose random or {', '.join(env_cfg.cpg.gait_contact_times)}"
-                )
-            env_cfg.gait.name = args.gait
+        if getattr(args, "base_checkpoint", None):
+            env_cfg.reflex.base_checkpoint = str(Path(args.base_checkpoint).resolve())
     if train_cfg is not None:
         # Explicit invocation controls visibility, including resumes of old headless runs.
         train_cfg.viewer.enabled = not args.headless

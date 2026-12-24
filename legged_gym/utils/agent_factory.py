@@ -12,38 +12,19 @@ from .helpers import class_to_dict
 
 def policy_contract(env):
     """Fields that must match when a saved policy is applied to this task."""
-    contract = {
-        "version": 3,
+    return {
+        "version": 4,
         "robot": env.cfg.asset.file,
         "asset_sha256": env.sim.asset_digest,
         "joint_names": env.dof_names,
-        "policy_obs": env.num_obs,
-        "critic_obs": env.num_privileged_obs,
+        "observations": {key: value.shape[-1] for key, value in env.get_observations().items()},
+        "actions": env.num_actions,
         "sim_dt": env.cfg.sim.dt,
         "decimation": env.cfg.control.decimation,
-        "action_scale": env.cfg.control.action_scale,
-        "clip_actions": env.cfg.control.clip_actions,
-        "default_joint_pos": env.default_dof_pos.tolist(),
-        "kp": env.p_gains.tolist(),
-        "kd": env.d_gains.tolist(),
-        "effort_limits": env.torque_limits.tolist(),
-        "armature": env.cfg.control.armature,
-        "frictionloss": env.cfg.control.frictionloss,
-        "foot_sites": env.cfg.asset.foot_sites,
-        "solver_settings": {
-            key: getattr(env.cfg.sim, key)
-            for key in ("iterations", "cone", "ls_iterations", "tolerance", "ls_tolerance", "ccd_iterations")
-        },
+        "control": class_to_dict(env.cfg.control),
+        "cpg": class_to_dict(env.cfg.cpg),
+        "scan_offsets": list(env.cfg.terrain.scan_offsets),
     }
-    contract["control_mode"] = env.cfg.control.mode
-    contract["observation_mode"] = env.cfg.env.observation
-    contract["cpg"] = class_to_dict(env.cfg.cpg)
-    contract["contact_settings"] = {
-        key: getattr(env.cfg.asset, key)
-        for key in ("self_collisions", "foot_contact_bodies", "foot_geoms", "foot_solimp", "reward_body")
-        if hasattr(env.cfg.asset, key)
-    }
-    return contract
 
 
 class TerminalPPO(PPO):
@@ -60,35 +41,32 @@ class TerminalPPO(PPO):
 
 
 def runner_config(cfg):
-    distribution = getattr(cfg.policy, "action_distribution", "gaussian")
-    if distribution == "gaussian":
-        distribution_cfg = {
-            "class_name": "rsl_rl.modules:GaussianDistribution",
-            "std_type": "scalar",
-            "init_std": cfg.policy.init_noise_std,
-        }
-    elif distribution == "beta":
-        distribution_cfg = {"class_name": "rsl_rl.modules:BetaDistribution", "action_range": [-1.0, 1.0]}
-    else:
-        raise ValueError(f"Unknown action distribution: {distribution}")
+    policy = cfg.policy
+    groups = getattr(policy, "actor_groups", ["policy"])
     actor = {
         "class_name": "rsl_rl.models:MLPModel",
-        "hidden_dims": cfg.policy.actor_hidden_dims,
-        "activation": cfg.policy.activation,
-        "obs_normalization": cfg.policy.obs_normalization,
-        "distribution_cfg": distribution_cfg,
+        "hidden_dims": policy.actor_hidden_dims,
+        "activation": policy.activation,
+        "obs_normalization": policy.obs_normalization,
+        "distribution_cfg": {
+            "class_name": "rsl_rl.modules:GaussianDistribution",
+            "std_type": "scalar",
+            "init_std": policy.init_noise_std,
+        },
     }
+    if hasattr(policy, "group_outputs"):
+        actor.update(class_name="legged_gym.utils.split_model:SplitMLPModel", group_outputs=policy.group_outputs)
     critic = {
         "class_name": "rsl_rl.models:MLPModel",
-        "hidden_dims": cfg.policy.critic_hidden_dims,
-        "activation": cfg.policy.activation,
-        "obs_normalization": cfg.policy.obs_normalization,
+        "hidden_dims": policy.critic_hidden_dims,
+        "activation": policy.activation,
+        "obs_normalization": policy.obs_normalization,
     }
     return {
         "seed": cfg.seed,
         "num_steps_per_env": cfg.runner.num_steps_per_env,
         "save_interval": cfg.runner.save_interval,
-        "obs_groups": {"actor": ["policy"], "critic": ["critic"]},
+        "obs_groups": {"actor": groups, "critic": ["critic"]},
         "actor": actor,
         "critic": critic,
         "algorithm": {
@@ -132,6 +110,5 @@ class PPORunner(OnPolicyRunner):
 
 
 def create_agent(env, cfg, log_dir=None, device="cpu"):
-    config = runner_config(deepcopy(cfg))
     env.capture_terminal_observations = True
-    return PPORunner(env, config, log_dir, device=device)
+    return PPORunner(env, runner_config(deepcopy(cfg)), log_dir, device=device)
