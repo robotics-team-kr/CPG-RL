@@ -30,29 +30,9 @@
 
 from legged_gym.utils.task_registry import task_registry
 
-from .mini_cheetah.allgaits import MiniCheetahAllGaits
-from .mini_cheetah.config import (
-    MiniCheetahAllGaitsCfg,
-    MiniCheetahAllGaitsGeometryActionCfg,
-    MiniCheetahAllGaitsGeometryCfg,
-    MiniCheetahAllGaitsPPO,
-    MiniCheetahCfg,
-    MiniCheetahJointCfg,
-    MiniCheetahJointPPO,
-    MiniCheetahPPO,
-)
-from .mini_cheetah.coop_allgaits import MiniCheetahCoopAllGaits
-from .mini_cheetah.coop_config import MiniCheetahCoopCfg
-from .mini_cheetah.mini_cheetah import MiniCheetah
+from .go2.config import Go2BaseCfg, Go2BasePPO, Go2ReflexCfg, Go2ReflexPPO
+from .go2.go2 import Go2
+from .go2.reflex import Go2Reflex
 
-task_registry.register("mini_cheetah_cpg", MiniCheetah, MiniCheetahCfg(), MiniCheetahPPO())
-task_registry.register("mini_cheetah_joint", MiniCheetah, MiniCheetahJointCfg(), MiniCheetahJointPPO())
-task_registry.register("mini_cheetah_allgaits", MiniCheetahAllGaits, MiniCheetahAllGaitsCfg(), MiniCheetahAllGaitsPPO())
-task_registry.register(
-    "mini_cheetah_allgaits_geometry", MiniCheetahAllGaits, MiniCheetahAllGaitsGeometryCfg(), MiniCheetahAllGaitsPPO()
-)
-task_registry.register(
-    "mini_cheetah_allgaits_geometry_action", MiniCheetahAllGaits, MiniCheetahAllGaitsGeometryActionCfg(), MiniCheetahAllGaitsPPO()
-)
-
-task_registry.register("mini_cheetah_coop_allgaits", MiniCheetahCoopAllGaits, MiniCheetahCoopCfg(), MiniCheetahAllGaitsPPO())
+task_registry.register("go2_base", Go2, Go2BaseCfg(), Go2BasePPO())
+task_registry.register("go2_reflex", Go2Reflex, Go2ReflexCfg(), Go2ReflexPPO())

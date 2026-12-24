@@ -117,7 +117,7 @@ class TrainingMonitor:
         )
         self.progress = gui.add_markdown("Waiting for the first training iteration…")
         self.motion = gui.add_markdown("Waiting for a training frame…")
-        self.cpg_status = gui.add_markdown("") if self.env.cfg.control.mode == "cpg" else None
+        self.cpg_status = gui.add_markdown("")
         empty = np.array([0.0], dtype=np.float64)
         self.velocity_plot = gui.add_uplot(
             (empty, empty, empty),
@@ -167,15 +167,10 @@ class TrainingMonitor:
         """Called only on the trainer thread; all mutable arrays are copied."""
         frame = self.env.get_monitor_frame(index)
         frame["time"] = time.monotonic() - self._start
-        if self.cpg_status is not None:
-            cpg = self.env.cpg
-            frame["cpg"] = np.stack(
-                (cpg.r[index], cpg.mu[index], cpg.omega[index] / (2 * np.pi), cpg.theta[index], cpg.phi[index])
-            ).copy()
-            if hasattr(cpg, "gait_names"):
-                frame["gait"] = cpg.gait_names[cpg.gait_ids[index]]
-                frame["phase_bias"] = cpg.phase_bias[index].copy()
-                frame["coupling_weights"] = cpg.coupling_weights.copy()
+        cpg = self.env.cpg
+        frame["cpg"] = np.stack(
+            (cpg.r[index], cpg.mu[index], cpg.theta_dot[index] / (2 * np.pi), cpg.theta[index])
+        ).copy()
         return frame
 
     def _step(self, *args):
@@ -284,21 +279,10 @@ class TrainingMonitor:
                 f"| Yaw rad/s | {command[2]:.2f} | {velocity[2]:.2f} |\n\n"
                 f"Feet (FR / FL / HR / HL): {contacts}"
             )
-            if self.cpg_status is not None:
-                rows = ["| Leg | r | μ | Hz | θ rad | φ rad |", "|---|---:|---:|---:|---:|---:|"]
-                for leg, values in zip(("FR", "FL", "HR", "HL"), frame["cpg"].T):
-                    rows.append(f"| {leg} | " + " | ".join(f"{v:.2f}" for v in values) + " |")
-                content = "**CPG state**\n\n" + "\n".join(rows)
-                if "gait" in frame:
-                    content += f"\n\n**Gait: {frame['gait']}** · FR / FL / HR / HL"
-                    for label, matrix in (
-                        ("W", frame["coupling_weights"]),
-                        ("Φ / 2π", frame["phase_bias"] / (2 * np.pi)),
-                    ):
-                        content += f"\n\n{label}\n\n| | FR | FL | HR | HL |\n|---|---:|---:|---:|---:|\n"
-                        for leg, row in zip(("FR", "FL", "HR", "HL"), matrix):
-                            content += f"| {leg} | " + " | ".join(f"{value:.2f}" for value in row) + " |\n"
-                self.cpg_status.content = content
+            rows = ["| Leg | r | μ | Hz | θ rad |", "|---|---:|---:|---:|---:|"]
+            for leg, values in zip(("FR", "FL", "HR", "HL"), frame["cpg"].T):
+                rows.append(f"| {leg} | " + " | ".join(f"{v:.2f}" for v in values) + " |")
+            self.cpg_status.content = "**CPG state**\n\n" + "\n".join(rows)
             history = np.asarray(self._velocity_history, dtype=float).T
             self.velocity_plot.data = tuple(history[[0, 1, 2]])
             self.lateral_velocity_plot.data = tuple(history[[0, 3, 4]])
