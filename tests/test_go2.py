@@ -10,6 +10,7 @@ from tensordict import TensorDict
 from legged_gym.envs import task_registry
 from legged_gym.envs.base.cpg import inverse_kinematics
 from legged_gym.envs.go2.config import Go2BaseCfg
+from legged_gym.scripts import evaluate
 from legged_gym.sim.mujoco_batch import load_model
 from legged_gym.sim.terrain import Terrain
 from legged_gym.utils.split_model import SplitMLPModel
@@ -141,4 +142,21 @@ def test_phase_knockout_removes_the_phase_reflex(base_checkpoint):
     env = task_registry.tasks["go2_reflex"][0](cfg)
     env.step(np.ones((2, 16)))
     assert not env.phase_rate.any() and env.foot_offset.any()
+    env.close()
+
+
+def test_evaluation_keeps_a_reflex_disabled_in_training_off(base_checkpoint, tmp_path):
+    args = SimpleNamespace(
+        rl_device="cpu", resume=False, checkpoint_path=None, learning_rate=None, log_root=str(tmp_path)
+    )
+    cfg, train_cfg = task_registry.get_cfgs("go2_reflex")
+    cfg.env.num_envs, cfg.sim.nthread = 2, 1
+    cfg.reflex.base_checkpoint, cfg.reflex.phase_enabled = str(base_checkpoint), False
+    env, _ = task_registry.make_env("go2_reflex", args, cfg)
+    runner, _ = task_registry.make_alg_runner(env, "go2_reflex", args, train_cfg)
+    path = next(tmp_path.glob("*/")) / "model_0.pt"
+    runner.save(str(path))
+    env.close()
+    env, _ = evaluate.make_env(path, {"terrain": "stairs", "level": 5}, "none", 2, 0, 0.6)
+    assert not env.cfg.reflex.phase_enabled and env.cfg.reflex.spatial_enabled
     env.close()

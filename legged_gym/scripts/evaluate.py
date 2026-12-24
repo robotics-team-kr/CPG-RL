@@ -69,7 +69,9 @@ def make_env(checkpoint, scenario, knockout, num_envs, seed, speed):
     cfg.fault.joints = scenario.get("fault", {}).get("joints", [])
     cfg.fault.strength = scenario.get("fault", {}).get("strength", 1.0)
     if task == "go2_reflex":
-        cfg.reflex.phase_enabled, cfg.reflex.spatial_enabled = KNOCKOUTS[knockout]
+        phase, spatial = KNOCKOUTS[knockout]
+        cfg.reflex.phase_enabled &= phase  # a reflex disabled in training stays disabled
+        cfg.reflex.spatial_enabled &= spatial
     env, _ = task_registry.make_env(task, args, cfg)
     runner, _ = task_registry.make_alg_runner(env, task, args, train_cfg, log_root=None)
     env.terrain_levels[:], env.terrain_types[:] = scenario["level"], 0
